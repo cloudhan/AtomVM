@@ -19,13 +19,20 @@
 #
 
 if (NOT DEFINED Elixir_FOUND)
-    find_program(ELIXIRC_PATH elixirc)
-
-    if (ELIXIRC_PATH)
-        message("Found Elixir")
-        set(Elixir_FOUND TRUE)
-    elseif(Elixir_FIND_REQUIRED)
-        message(FATAL_ERROR "Elixir compiler not found")
+    # Elixir lib build currently uses POSIX shell helpers (mkdir -p, sh -c, mv).
+    # Skip on Windows host MVP; Erlang/OTP alone is enough for atomvmlib + hello_world.
+    if (WIN32)
+        message(STATUS "Skipping Elixir on Windows (POSIX-only elixirc packaging helpers)")
         set(Elixir_FOUND FALSE)
+    else()
+        find_program(ELIXIRC_PATH elixirc)
+
+        if (ELIXIRC_PATH)
+            message("Found Elixir")
+            set(Elixir_FOUND TRUE)
+        elseif(Elixir_FIND_REQUIRED)
+            message(FATAL_ERROR "Elixir compiler not found")
+            set(Elixir_FOUND FALSE)
+        endif()
     endif()
 endif()

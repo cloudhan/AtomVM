@@ -8,8 +8,10 @@
 # Prerequisites:
 #   - Visual Studio 2022 (or Build Tools) with MSVC + C++ CMake tools
 #   - Ninja (bundled with VS CMake tools is fine)
-#   - gperf on PATH (winget install oss-winget.gperf)
-#   - Erlang/OTP erlc/erl on PATH to build libs/examples (optional if -RuntimeOnly)
+#   - gperf on PATH (winget install oss-winget.gperf) — GNU perfect hash, not a profiler
+#   - Erlang/OTP erlc/erl/escript on PATH
+#   - rebar3 escript: tools/dev/rebar3 or %USERPROFILE%\Downloads\rebar3
+#     (tools/dev/rebar3.cmd wraps escript; optional if -RuntimeOnly)
 
 [CmdletBinding()]
 param(
@@ -26,6 +28,16 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 Set-Location $RepoRoot
+
+# Prefer project rebar3 wrapper; allow predownloaded escript in Downloads.
+$devTools = Join-Path $RepoRoot "tools\dev"
+$env:Path = "C:\Program Files\Erlang OTP\bin;$devTools;" + $env:Path
+$downloadsRebar = Join-Path $env:USERPROFILE "Downloads\rebar3"
+$localRebar = Join-Path $devTools "rebar3"
+if ((-not (Test-Path $localRebar)) -and (Test-Path $downloadsRebar)) {
+    Write-Host "Using rebar3 from $downloadsRebar"
+    Copy-Item $downloadsRebar $localRebar -Force
+}
 
 function Find-VsDevCmd {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
@@ -116,6 +128,20 @@ if ($RuntimeOnly) {
     $cmakeArgs += "-DAVM_BUILD_RUNTIME_ONLY=OFF"
 }
 
+# Prefer a prebuilt packbeam escript (avoids rebar3/Hex hangs on some Windows networks).
+$packbeamCandidates = @(
+    (Join-Path $env:USERPROFILE "workspaces\atomvm_packbeam\_build\default\bin\packbeam"),
+    (Join-Path $RepoRoot "..\atomvm_packbeam\_build\default\bin\packbeam"),
+    "C:\Users\cloud\workspaces\atomvm_packbeam\_build\default\bin\packbeam"
+)
+foreach ($p in $packbeamCandidates) {
+    if (Test-Path $p) {
+        $cmakeArgs += "-DPACKBEAM_PREBUILT=$p"
+        Write-Host "PACKBEAM_PREBUILT=$p"
+        break
+    }
+}
+
 if (-not $SkipConfigure) {
     Write-Host "==> cmake configure" -ForegroundColor Cyan
     & cmake @cmakeArgs
@@ -123,7 +149,14 @@ if (-not $SkipConfigure) {
 }
 
 Write-Host "==> cmake build" -ForegroundColor Cyan
-& cmake --build $buildPath
+$buildTargets = @()
+if (-not $RuntimeOnly) {
+    # Ensure host MVP artifacts exist when building libs/examples.
+    $buildTargets = @("--target", "AtomVM", "atomvmlib", "hello_world")
+    # Also build C unit tests
+    $buildTargets += @("test-mailbox", "test-structs", "test-heap", "test-enif")
+}
+& cmake --build $buildPath @buildTargets
 if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
 
 # generic_win32 sets RUNTIME_OUTPUT_DIRECTORY to ../../ of the platform binary dir → build-win/src/
@@ -183,7 +216,7 @@ if (-not $SkipTests) {
         Write-Host "No C unit test executables found; skipping unit tests." -ForegroundColor Yellow
     }
 
-    # Smoke: hello_world if examples were built
+    # Smoke: hello_world (required for full MVP builds)
     $hello = Get-ChildItem $buildPath -Recurse -Filter "hello_world.avm" -ErrorAction SilentlyContinue | Select-Object -First 1
     $atomvmlib = Get-ChildItem $buildPath -Recurse -Filter "atomvmlib.avm" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($hello -and $atomvmlib) {
@@ -192,8 +225,11 @@ if (-not $SkipTests) {
         if ($LASTEXITCODE -ne 0) {
             throw "hello_world smoke failed"
         }
+        Write-Host "hello_world smoke OK" -ForegroundColor Green
+    } elseif (-not $RuntimeOnly) {
+        throw "hello_world.avm / atomvmlib.avm missing — full MVP requires Erlang libs (rebar3/packbeam, not -RuntimeOnly)"
     } else {
-        Write-Host "hello_world.avm / atomvmlib.avm not found; skip AVM smoke (need rebar3 + Erlang libs)." -ForegroundColor Yellow
+        Write-Host "hello_world.avm / atomvmlib.avm not found; skip AVM smoke (-RuntimeOnly)." -ForegroundColor Yellow
     }
 }
 
