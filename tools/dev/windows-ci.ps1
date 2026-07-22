@@ -99,6 +99,7 @@ if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
 }
 $null = Ensure-Tool "ninja" "Install Ninja or use the copy bundled with Visual Studio CMake tools."
 $null = Ensure-Tool "cl" "MSVC cl.exe missing after VsDevCmd — check VS install."
+# gperf = GNU Perfect Hash Function Generator (build-time only; not a profiler).
 $null = Ensure-Tool "gperf" "winget install oss-winget.gperf  (then restart shell or refresh PATH)"
 
 $buildPath = Join-Path $RepoRoot $BuildDir
@@ -142,15 +143,15 @@ Write-Host "Built: $atomvm" -ForegroundColor Green
 if ($LASTEXITCODE -ne 0) { throw "AtomVM -v failed" }
 
 if (-not $SkipTests) {
-    # Required for green local CI on Windows MVP (heap/enif still crash — tracked separately).
+    # Required C unit tests for Windows MVP local CI.
     $requiredTests = @(
         "tests\test-mailbox.exe",
-        "tests\test-structs.exe"
-    )
-    # Optional / known-incomplete until further MSVC fixes.
-    $optionalTests = @(
+        "tests\test-structs.exe",
         "tests\test-heap.exe",
-        "tests\test-enif.exe",
+        "tests\test-enif.exe"
+    )
+    # Optional until ported (POSIX libgen / GCC attrs / BEAM packs).
+    $optionalTests = @(
         "tests\test-erlang.exe",
         "tests\test-jit_stream_flash.exe"
     )
