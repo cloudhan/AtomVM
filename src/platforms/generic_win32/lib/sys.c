@@ -1,0 +1,288 @@
+/*
+ * This file is part of AtomVM.
+ *
+ * Copyright 2026 AtomVM contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
+ */
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include "win32_sys.h"
+
+#include "avmpack.h"
+#include "defaultatoms.h"
+#include "globalcontext.h"
+#include "iff.h"
+#include "module.h"
+#include "synclist.h"
+#include "utils.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+// #define ENABLE_TRACE
+#include "trace.h"
+
+void platform_defaultatoms_init(GlobalContext *glb)
+{
+    UNUSED(glb);
+}
+
+void sys_init_platform(GlobalContext *glb)
+{
+    struct GenericWin32PlatformData *platform = malloc(sizeof(struct GenericWin32PlatformData));
+    if (IS_NULL_PTR(platform)) {
+        fprintf(stderr, "Out of memory initializing Windows platform\n");
+        AVM_ABORT();
+    }
+
+    LARGE_INTEGER freq;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0) {
+        fprintf(stderr, "QueryPerformanceFrequency failed\n");
+        free(platform);
+        AVM_ABORT();
+    }
+    platform->qpc_frequency = freq.QuadPart;
+    glb->platform_data = platform;
+}
+
+void sys_free_platform(GlobalContext *glb)
+{
+    free(glb->platform_data);
+    glb->platform_data = NULL;
+}
+
+void sys_poll_events(GlobalContext *glb, int timeout_ms)
+{
+    UNUSED(glb);
+
+    if (timeout_ms == SYS_POLL_EVENTS_DO_NOT_WAIT) {
+        return;
+    }
+    if (timeout_ms == SYS_POLL_EVENTS_WAIT_FOREVER) {
+        /* MVP is single-scheduler with no I/O; block for a long time. */
+        Sleep(INFINITE);
+        return;
+    }
+    if (timeout_ms > 0) {
+        Sleep((DWORD) timeout_ms);
+    }
+}
+
+void sys_listener_destroy(struct ListHead *item)
+{
+    EventListener *listener = GET_LIST_ENTRY(item, EventListener, listeners_list_head);
+    free((void *) listener);
+}
+
+void sys_register_listener(GlobalContext *global, EventListener *listener)
+{
+    struct ListHead *listeners = synclist_wrlock(&global->listeners);
+    list_append(listeners, &listener->listeners_list_head);
+    synclist_unlock(&global->listeners);
+}
+
+void sys_unregister_listener(GlobalContext *global, EventListener *listener)
+{
+    struct ListHead *dummy = synclist_wrlock(&global->listeners);
+    UNUSED(dummy);
+    list_remove(&listener->listeners_list_head);
+    synclist_unlock(&global->listeners);
+}
+
+void sys_register_select_event(GlobalContext *global, ErlNifEvent event, bool is_write)
+{
+    UNUSED(global);
+    UNUSED(event);
+    UNUSED(is_write);
+}
+
+void sys_unregister_select_event(GlobalContext *global, ErlNifEvent event, bool is_write)
+{
+    UNUSED(global);
+    UNUSED(event);
+    UNUSED(is_write);
+}
+
+void sys_time(struct timespec *t)
+{
+    /* 100ns intervals between Windows epoch (1601) and Unix epoch (1970). */
+    static const uint64_t kEpochDiff = 116444736000000000ULL;
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER uli;
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    uint64_t ticks = uli.QuadPart - kEpochDiff;
+    t->tv_sec = (time_t) (ticks / 10000000ULL);
+    t->tv_nsec = (long) ((ticks % 10000000ULL) * 100);
+}
+
+void sys_monotonic_time(struct timespec *t)
+{
+    uint64_t us = sys_monotonic_time_u64();
+    t->tv_sec = (time_t) (us / 1000000ULL);
+    t->tv_nsec = (long) ((us % 1000000ULL) * 1000ULL);
+}
+
+uint64_t sys_monotonic_time_u64(void)
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+
+    /* sys_monotonic_time_u64 has no GlobalContext; re-query frequency (stable). */
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    if (f.QuadPart <= 0) {
+        return 0;
+    }
+    return (uint64_t) ((now.QuadPart * 1000000LL) / f.QuadPart);
+}
+
+uint64_t sys_monotonic_time_ms_to_u64(uint64_t ms)
+{
+    return ms * 1000ULL;
+}
+
+uint64_t sys_monotonic_time_u64_to_ms(uint64_t t)
+{
+    return t / 1000ULL;
+}
+
+enum OpenAVMResult sys_open_avm_from_file(GlobalContext *global, const char *path, struct AVMPackData **data)
+{
+    UNUSED(global);
+    TRACE("sys_open_avm_from_file: %s\n", path);
+
+    FILE *f = fopen(path, "rb");
+    if (IS_NULL_PTR(f)) {
+        return AVM_OPEN_CANNOT_OPEN;
+    }
+
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return AVM_OPEN_CANNOT_READ;
+    }
+    long file_size = ftell(f);
+    if (file_size < 0) {
+        fclose(f);
+        return AVM_OPEN_CANNOT_READ;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return AVM_OPEN_CANNOT_READ;
+    }
+
+    uint8_t *buf = malloc((size_t) file_size);
+    if (IS_NULL_PTR(buf)) {
+        fclose(f);
+        return AVM_OPEN_FAILED_ALLOC;
+    }
+
+    size_t nread = fread(buf, 1, (size_t) file_size, f);
+    fclose(f);
+    if (nread != (size_t) file_size) {
+        free(buf);
+        return AVM_OPEN_CANNOT_READ;
+    }
+
+    if (UNLIKELY(!avmpack_is_valid(buf, (uint32_t) file_size))) {
+        free(buf);
+        return AVM_OPEN_INVALID;
+    }
+
+    struct InMemoryAVMPack *avmpack_data = malloc(sizeof(struct InMemoryAVMPack));
+    if (IS_NULL_PTR(avmpack_data)) {
+        free(buf);
+        return AVM_OPEN_FAILED_ALLOC;
+    }
+    avmpack_data_init(&avmpack_data->base, &in_memory_avm_pack_info);
+    avmpack_data->base.data = buf;
+    *data = &avmpack_data->base;
+    return AVM_OPEN_OK;
+}
+
+Module *sys_load_module_from_file(GlobalContext *global, const char *path)
+{
+    TRACE("sys_load_module_from_file: %s\n", path);
+
+    FILE *f = fopen(path, "rb");
+    if (IS_NULL_PTR(f)) {
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long file_size = ftell(f);
+    if (file_size < 0) {
+        fclose(f);
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+
+    uint8_t *buf = malloc((size_t) file_size);
+    if (IS_NULL_PTR(buf)) {
+        fclose(f);
+        return NULL;
+    }
+    size_t nread = fread(buf, 1, (size_t) file_size, f);
+    fclose(f);
+    if (nread != (size_t) file_size) {
+        free(buf);
+        return NULL;
+    }
+
+    if (UNLIKELY(!iff_is_valid_beam(buf))) {
+        fprintf(stderr, "%s is not a valid BEAM file.\n", path);
+        free(buf);
+        return NULL;
+    }
+
+    Module *new_module = module_new_from_iff_binary(global, buf, (uint32_t) file_size);
+    if (IS_NULL_PTR(new_module)) {
+        free(buf);
+        return NULL;
+    }
+    /* Module holds pointers into buf; free via platform data when destroyed is not
+     * wired for MVP — leak is acceptable only for short-lived CLI loads. Prefer
+     * AVM packs for production use. */
+    new_module->module_platform_data = buf;
+    return new_module;
+}
+
+Context *sys_create_port(GlobalContext *glb, const char *driver_name, term opts)
+{
+    UNUSED(glb);
+    UNUSED(driver_name);
+    UNUSED(opts);
+    return NULL;
+}
+
+term sys_get_info(Context *ctx, term key)
+{
+    UNUSED(ctx);
+    UNUSED(key);
+    return UNDEFINED_ATOM;
+}

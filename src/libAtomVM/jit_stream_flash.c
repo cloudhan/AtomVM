@@ -32,6 +32,7 @@
 #include "platform_defaultatoms.h"
 #include "sys.h"
 #include "term.h"
+#include "utils.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -63,6 +64,7 @@ static uint32_t crc32(const uint8_t *data, size_t len)
  *
  * Each compiled module has an entry with this header followed by the native code.
  */
+AVM_PACKED_PUSH
 struct JITEntry
 {
     uint16_t magic; ///< Magic number (JIT_ENTRY_MAGIC) or 0xFFFF for free space
@@ -70,7 +72,8 @@ struct JITEntry
     uint32_t code; ///< Pointer to original BEAM code (32-bit for flash storage)
     uint32_t labels; ///< Number of labels
     uint32_t size; ///< Size of native code in bytes
-} __attribute__((packed));
+} AVM_PACKED;
+AVM_PACKED_POP
 
 _Static_assert(sizeof(struct JITEntry) == 16, "sizeof(struct JITEntry) must be 16");
 

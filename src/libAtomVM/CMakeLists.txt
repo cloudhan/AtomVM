@@ -150,7 +150,10 @@ if (ADVANCED_TRACING)
     target_compile_definitions(libAtomVM PUBLIC ENABLE_ADVANCED_TRACE)
 endif()
 
-target_link_libraries(libAtomVM PUBLIC m)
+# libm is part of the MSVC CRT on Windows; do not link a separate "m" library.
+if(NOT WIN32)
+    target_link_libraries(libAtomVM PUBLIC m)
+endif()
 include(CheckCSourceCompiles)
 set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -Werror=unknown-pragmas")
 check_c_source_compiles("

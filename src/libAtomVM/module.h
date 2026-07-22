@@ -38,6 +38,7 @@
 #include "globalcontext.h"
 #include "jit.h"
 #include "term.h"
+#include "utils.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,7 @@ typedef struct Mutex Mutex;
 #define SMP_MODULE_UNLOCK(mod)
 #endif
 
+AVM_PACKED_PUSH
 typedef struct
 {
     char magic[4];
@@ -71,14 +73,14 @@ typedef struct
     uint32_t functions_count;
 
     uint8_t code[1];
-} __attribute__((packed)) CodeChunk;
+} AVM_PACKED CodeChunk;
 
 typedef struct
 {
     uint16_t architecture;
     uint16_t variant;
     uint32_t offset;
-} __attribute__((packed)) NativeCodeArch;
+} AVM_PACKED NativeCodeArch;
 
 typedef struct
 {
@@ -89,7 +91,8 @@ typedef struct
     uint16_t version;
     uint16_t architectures_count;
     NativeCodeArch architectures[1];
-} __attribute__((packed)) NativeCodeChunk;
+} AVM_PACKED NativeCodeChunk;
+AVM_PACKED_POP
 
 struct ExportedFunction;
 

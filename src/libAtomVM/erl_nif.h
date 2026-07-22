@@ -27,6 +27,7 @@
 #define _ERL_NIF_H_
 
 #include "term_typedef.h"
+#include "utils.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -214,7 +215,8 @@ int enif_release_resource(void *resource);
  * @param obj resource
  * @return a new term representing the resource
  */
-ERL_NIF_TERM enif_make_resource(ErlNifEnv *env, void *obj) __attribute__((deprecated("use memory_erl_nif_env_ensure_free + term_from_resource instead")));
+AVM_DEPRECATED("use memory_erl_nif_env_ensure_free + term_from_resource instead")
+ERL_NIF_TERM enif_make_resource(ErlNifEnv *env, void *obj);
 
 /**
  * @brief create a binary term memory managed by a resource.
@@ -238,7 +240,8 @@ ERL_NIF_TERM enif_make_resource(ErlNifEnv *env, void *obj) __attribute__((deprec
  * @param size size of the data
  * @return a new binary term
  */
-ERL_NIF_TERM enif_make_resource_binary(ErlNifEnv *env, void *obj, const void *data, size_t size) __attribute__((deprecated("use memory_erl_nif_env_ensure_free + term_from_resource_binary instead")));
+AVM_DEPRECATED("use memory_erl_nif_env_ensure_free + term_from_resource_binary instead")
+ERL_NIF_TERM enif_make_resource_binary(ErlNifEnv *env, void *obj, const void *data, size_t size);
 
 /**
  * @brief Run a POSIX-like select on a given object (event) and send a message

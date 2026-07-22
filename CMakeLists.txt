@@ -85,6 +85,19 @@ if((${CMAKE_SYSTEM_NAME} STREQUAL "Darwin") OR
    (${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD") OR
    (${CMAKE_SYSTEM_NAME} STREQUAL "DragonFly"))
     add_subdirectory(src/platforms/generic_unix)
+elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Windows")
+    if (CMAKE_GENERATOR MATCHES "Visual Studio")
+        message(FATAL_ERROR
+            "The Visual Studio CMake generator is not supported (slow multi-config projects). "
+            "Use Ninja with MSVC instead, e.g.:\n"
+            "  cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release\n"
+            "  cmake --build build")
+    endif()
+    # MVP host: single-scheduler, no sockets/JIT. Full IOCP+SMP is a later phase.
+    set(AVM_DISABLE_SMP ON CACHE BOOL "Disable SMP." FORCE)
+    set(AVM_DISABLE_TASK_DRIVER ON CACHE BOOL "Disable task driver support." FORCE)
+    set(AVM_DISABLE_JIT ON CACHE BOOL "Disable just in time compilation." FORCE)
+    add_subdirectory(src/platforms/generic_win32)
 else()
     message(FATAL_ERROR "Unsupported platform: ${CMAKE_SYSTEM_NAME}")
 endif()
@@ -94,16 +107,27 @@ if(NOT AVM_BUILD_RUNTIME_ONLY)
 endif()
 
 if(Erlang_FOUND)
-    add_subdirectory(tools/packbeam)
-    add_subdirectory(tools/uf2tool)
+    find_program(REBAR3 rebar3)
+    if(REBAR3)
+        add_subdirectory(tools/packbeam)
+        add_subdirectory(tools/uf2tool)
+    else()
+        message(WARNING "rebar3 not found: skipping packbeam and uf2tool")
+    endif()
 endif()
 
 if (NOT "${CMAKE_GENERATOR}" MATCHES "Xcode")
-    add_custom_target(dialyzer COMMENT "Run dialyzer")
-    add_subdirectory(libs)
-    add_subdirectory(src/platforms/stm32/tests/test_erl_sources)
-    if(NOT AVM_BUILD_RUNTIME_ONLY)
-        add_subdirectory(examples)
-        add_subdirectory(doc)
+    # Windows without rebar3 (or runtime-only): build C VM/tests only.
+    # Unix keeps historical behavior (libs even with AVM_BUILD_RUNTIME_ONLY).
+    if(WIN32 AND (AVM_BUILD_RUNTIME_ONLY OR NOT REBAR3))
+        message(STATUS "Skipping Erlang libs/examples/doc (Windows runtime-only and/or rebar3 not found)")
+    else()
+        add_custom_target(dialyzer COMMENT "Run dialyzer")
+        add_subdirectory(libs)
+        add_subdirectory(src/platforms/stm32/tests/test_erl_sources)
+        if(NOT AVM_BUILD_RUNTIME_ONLY)
+            add_subdirectory(examples)
+            add_subdirectory(doc)
+        endif()
     endif()
 endif()
