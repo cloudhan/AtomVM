@@ -23,12 +23,14 @@ project(libAtomVMPlatformGenericWin32)
 
 set(HEADER_FILES
     win32_sys.h
+    mapped_file.h
     platform_defaultatoms.def
     platform_defaultatoms.h
     ../../../libAtomVM/sys.h
 )
 
 set(SOURCE_FILES
+    mapped_file.c
     platform_nifs.c
     sys.c
     win32_compat.c
@@ -45,6 +47,7 @@ target_compile_features(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC c_std_11)
 if(MSVC)
     target_compile_options(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC /W3)
     target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC _CRT_SECURE_NO_WARNINGS)
+    target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_TZ_USE_SETENV_FALLBACK=1)
 endif()
 
 target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC libAtomVM)

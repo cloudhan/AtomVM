@@ -10,6 +10,8 @@
  * POSIX-ish helpers missing from the MSVC CRT, used by portable libAtomVM code.
  */
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -32,6 +34,37 @@ struct tm *localtime_r(const time_t *timer, struct tm *buf)
         return NULL;
     }
     return buf;
+}
+
+/* POSIX-ish env helpers used by nifs.c TZ fallback path. */
+int setenv(const char *name, const char *value, int overwrite)
+{
+    if (!overwrite && getenv(name) != NULL) {
+        return 0;
+    }
+    size_t len = strlen(name) + 1 + strlen(value) + 1;
+    char *entry = malloc(len);
+    if (entry == NULL) {
+        return -1;
+    }
+    snprintf(entry, len, "%s=%s", name, value);
+    int rc = _putenv(entry);
+    /* _putenv copies on some CRT versions; free always to avoid leak of our buffer. */
+    free(entry);
+    return rc;
+}
+
+int unsetenv(const char *name)
+{
+    size_t len = strlen(name) + 2;
+    char *entry = malloc(len);
+    if (entry == NULL) {
+        return -1;
+    }
+    snprintf(entry, len, "%s=", name);
+    int rc = _putenv(entry);
+    free(entry);
+    return rc;
 }
 
 void *memmem(const void *haystack, size_t haystacklen, const void *needle, size_t needlelen)

@@ -56,6 +56,8 @@ if(MSVC)
     # MSVC C11 atomics / flexible array members live behind /experimental:c11atomics on older toolsets;
     # VS 2022 17.x accepts c_std_11. Disable noisy CRT secure warnings for POSIX-ish names.
     target_compile_definitions(AtomVM PUBLIC _CRT_SECURE_NO_WARNINGS)
+    # Windows has no POSIX environ swap; use setenv-style TZ fallback in nifs.c.
+    target_compile_definitions(AtomVM PUBLIC AVM_TZ_USE_SETENV_FALLBACK=1)
 endif()
 
 add_subdirectory(lib)

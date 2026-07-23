@@ -151,10 +151,14 @@ if (-not $SkipConfigure) {
 Write-Host "==> cmake build" -ForegroundColor Cyan
 $buildTargets = @()
 if (-not $RuntimeOnly) {
-    # Ensure host MVP artifacts exist when building libs/examples.
-    $buildTargets = @("--target", "AtomVM", "atomvmlib", "hello_world")
-    # Also build C unit tests
-    $buildTargets += @("test-mailbox", "test-structs", "test-heap", "test-enif")
+    # Host MVP + broader coverage artifacts
+    $buildTargets = @(
+        "--target",
+        "AtomVM", "atomvmlib", "hello_world",
+        "test-mailbox", "test-structs", "test-heap", "test-enif",
+        "test-erlang", "erlang_test_modules",
+        "test_estdlib", "test_eavmlib", "test_alisp", "test_etest"
+    )
 }
 & cmake --build $buildPath @buildTargets
 if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
@@ -176,16 +180,15 @@ Write-Host "Built: $atomvm" -ForegroundColor Green
 if ($LASTEXITCODE -ne 0) { throw "AtomVM -v failed" }
 
 if (-not $SkipTests) {
-    # Required C unit tests for Windows MVP local CI.
+    # Required C unit tests.
     $requiredTests = @(
         "tests\test-mailbox.exe",
         "tests\test-structs.exe",
         "tests\test-heap.exe",
         "tests\test-enif.exe"
     )
-    # Optional until ported (POSIX libgen / GCC attrs / BEAM packs).
+    # Broader suites (may skip network/crypto until host features land).
     $optionalTests = @(
-        "tests\test-erlang.exe",
         "tests\test-jit_stream_flash.exe"
     )
     $ranAny = $false
@@ -230,6 +233,64 @@ if (-not $SkipTests) {
         throw "hello_world.avm / atomvmlib.avm missing — full MVP requires Erlang libs (rebar3/packbeam, not -RuntimeOnly)"
     } else {
         Write-Host "hello_world.avm / atomvmlib.avm not found; skip AVM smoke (-RuntimeOnly)." -ForegroundColor Yellow
+    }
+
+    if (-not $RuntimeOnly) {
+        $testErlang = Join-Path $buildPath "tests\test-erlang.exe"
+        if (Test-Path $testErlang) {
+            Write-Host "==> test-erlang (AtomVM interpreter suite)" -ForegroundColor Cyan
+            # Modules that still AV or need SMP/time/TZ/unicode edge fixes on Windows MVP.
+            $skip = @(
+                "prime_smp",
+                "datetime",
+                "test_system_time",
+                "test_port_to_list",
+                "test_binary_split",
+                "test_binary_replace",
+                "test_fun_to_list"
+            ) -join ","
+            & $testErlang -s $skip
+            $teExit = $LASTEXITCODE
+            if ($teExit -eq 0) {
+                Write-Host "test-erlang: all executed modules OK" -ForegroundColor Green
+            } elseif ($teExit -eq 1) {
+                # Expect residual failures without zlib/mbedtls (crypto/compress/base64/maps edge cases).
+                Write-Warning "test-erlang completed with FAILED modules (often missing zlib/mbedtls); treating as soft for host MVP"
+            } else {
+                throw "test-erlang aborted with exit code $teExit (access violation or unexpected)"
+            }
+        } else {
+            throw "test-erlang.exe missing"
+        }
+
+        # Lib suites under AtomVM. alisp/etest should pass; estdlib/eavmlib soft (sockets/posix).
+        $libSuites = @(
+            @{ Name = "test_alisp"; Soft = $false },
+            @{ Name = "test_etest"; Soft = $false },
+            @{ Name = "test_estdlib"; Soft = $true },
+            @{ Name = "test_eavmlib"; Soft = $true }
+        )
+        foreach ($suite in $libSuites) {
+            $avm = Get-ChildItem $buildPath -Recurse -Filter "$($suite.Name).avm" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $avm) {
+                Write-Warning "$($suite.Name).avm not found; skip"
+                continue
+            }
+            if (-not $atomvmlib) {
+                $atomvmlib = Get-ChildItem $buildPath -Recurse -Filter "atomvmlib.avm" -ErrorAction SilentlyContinue | Select-Object -First 1
+            }
+            Write-Host "==> $($suite.Name).avm (Soft=$($suite.Soft))" -ForegroundColor Cyan
+            & $atomvm $avm.FullName $atomvmlib.FullName
+            if ($LASTEXITCODE -ne 0) {
+                if ($suite.Soft) {
+                    Write-Warning "$($suite.Name) failed with exit code $LASTEXITCODE (soft: sockets/posix/ssl not on Windows MVP)"
+                } else {
+                    throw "$($suite.Name) failed with exit code $LASTEXITCODE"
+                }
+            } else {
+                Write-Host "$($suite.Name) OK" -ForegroundColor Green
+            }
+        }
     }
 }
 

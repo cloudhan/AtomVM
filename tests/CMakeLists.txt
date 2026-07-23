@@ -21,13 +21,12 @@
 cmake_minimum_required (VERSION 3.13)
 project (tests)
 
-# Windows MVP: skip tests that still need POSIX (libgen) or GCC-only attributes.
+# test-jit_stream_flash uses GCC-only attributes; skip on MSVC for now.
 set(AVM_HAVE_TEST_ERLANG ON)
 set(AVM_HAVE_TEST_JIT_STREAM_FLASH ON)
 if(WIN32)
-    set(AVM_HAVE_TEST_ERLANG OFF)
     set(AVM_HAVE_TEST_JIT_STREAM_FLASH OFF)
-    message(STATUS "Windows: building C unit tests only (skipping test-erlang, test-jit_stream_flash for now)")
+    message(STATUS "Windows: enabling test-erlang + lib AVM suites; skipping test-jit_stream_flash")
 endif()
 
 if(AVM_HAVE_TEST_ERLANG)
@@ -135,23 +134,28 @@ target_link_libraries(test-heap PRIVATE libAtomVM libAtomVM${PLATFORM_LIB_SUFFIX
 target_link_libraries(test-mailbox PRIVATE libAtomVM libAtomVM${PLATFORM_LIB_SUFFIX})
 target_link_libraries(test-structs PRIVATE libAtomVM libAtomVM${PLATFORM_LIB_SUFFIX})
 
-# Except for XCode, also compile beams (needs packbeam/rebar3 + core libs).
+# Except for XCode, also compile beams / pack lib suites.
+# Note: PackBEAM and eavmlib targets are defined later in the top-level
+# CMakeLists (after tests/), so we must not require TARGET PackBEAM here.
 if (NOT "${CMAKE_GENERATOR}" MATCHES "Xcode")
-    if (AVM_HAVE_TEST_ERLANG AND TARGET PackBEAM AND TARGET eavmlib)
-        add_dependencies(test-erlang erlang_test_modules)
+    if (AVM_HAVE_TEST_ERLANG)
         add_subdirectory(erlang_tests)
+        add_dependencies(test-erlang erlang_test_modules)
         add_subdirectory(libs/etest)
         add_subdirectory(libs/estdlib)
         add_subdirectory(libs/eavmlib)
         add_subdirectory(libs/alisp)
-        add_subdirectory(libs/jit)
+        # JIT suites need JIT-enabled builds and extra tooling.
+        if (NOT AVM_DISABLE_JIT AND NOT WIN32)
+            add_subdirectory(libs/jit)
+        endif()
         if (Elixir_FOUND)
             add_subdirectory(libs/exavmlib)
         else()
             message("Unable to find elixirc -- skipping Elixir tests")
         endif()
     else()
-        message(STATUS "Skipping BEAM/Erlang test packs (PackBEAM/eavmlib not available or test-erlang disabled)")
+        message(STATUS "Skipping BEAM/Erlang tests (test-erlang disabled)")
     endif()
 endif()
 

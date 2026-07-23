@@ -19,14 +19,94 @@
  */
 
 #include <assert.h>
-#include <libgen.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#define chdir _chdir
+/* Minimal dirname (modifies path like POSIX). */
+static char *dirname(char *path)
+{
+    char *p = strrchr(path, '\\');
+    char *q = strrchr(path, '/');
+    if (q != NULL && (p == NULL || q > p)) {
+        p = q;
+    }
+    if (p == NULL) {
+        path[0] = '.';
+        path[1] = '\0';
+        return path;
+    }
+    if (p == path) {
+        path[1] = '\0';
+        return path;
+    }
+    *p = '\0';
+    return path;
+}
+/* Minimal getopt for the flags used by this harness (-h, -b, -c, -s). */
+static int opterr = 1;
+static int optind = 1;
+static int optopt;
+static char *optarg;
+static int getopt(int argc, char *const argv[], const char *optstring)
+{
+    static char *next = NULL;
+    if (optind >= argc || argv[optind] == NULL || argv[optind][0] != '-' || argv[optind][1] == '\0') {
+        next = NULL;
+        return -1;
+    }
+    if (strcmp(argv[optind], "--") == 0) {
+        optind++;
+        next = NULL;
+        return -1;
+    }
+    if (next == NULL || *next == '\0') {
+        next = argv[optind] + 1;
+    }
+    optopt = *next++;
+    const char *p = strchr(optstring, optopt);
+    if (p == NULL) {
+        if (*next == '\0') {
+            optind++;
+            next = NULL;
+        }
+        if (opterr) {
+            fprintf(stderr, "Unknown option -%c\n", optopt);
+        }
+        return '?';
+    }
+    if (p[1] == ':') {
+        if (*next != '\0') {
+            optarg = next;
+            optind++;
+            next = NULL;
+        } else if (optind + 1 < argc) {
+            optarg = argv[++optind];
+            optind++;
+            next = NULL;
+        } else {
+            if (*next == '\0') {
+                optind++;
+                next = NULL;
+            }
+            return ':';
+        }
+    } else if (*next == '\0') {
+        optind++;
+        next = NULL;
+    }
+    return optopt;
+}
+#else
+#include <libgen.h>
 #include <unistd.h>
+#endif
 
 #include "atom.h"
 #include "bif.h"
@@ -801,9 +881,18 @@ int main(int argc, char **argv)
     fprintf(stderr, "Seed is %li\n", (long int) seed);
     srand(seed);
 
-    if (chdir(dirname(name)) != 0) {
-        perror("Error: ");
-        return EXIT_FAILURE;
+    /* Binary lives in tests/; beams are under tests/erlang_tests/ (chdir later). */
+    {
+        char path_buf[1024];
+        if (strlen(name) >= sizeof(path_buf)) {
+            fprintf(stderr, "Executable path too long\n");
+            return EXIT_FAILURE;
+        }
+        memcpy(path_buf, name, strlen(name) + 1);
+        if (chdir(dirname(path_buf)) != 0) {
+            perror("Error changing to tests directory");
+            return EXIT_FAILURE;
+        }
     }
 
     int opt;
