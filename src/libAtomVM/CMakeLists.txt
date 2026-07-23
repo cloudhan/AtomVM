@@ -297,16 +297,49 @@ if(AVM_CREATE_STACKTRACES)
     target_compile_definitions(libAtomVM PUBLIC AVM_CREATE_STACKTRACES)
 endif()
 
-# Automatically use zlib if present to load .beam files
+# Automatically use zlib if present to load .beam files / zlib NIFs.
+# Host platforms: Unix and Windows (MSVC via vcpkg/system or FetchContent).
+option(AVM_FETCH_ZLIB "Fetch zlib via CMake FetchContent when find_package fails" ${WIN32})
 if ((${CMAKE_SYSTEM_NAME} STREQUAL "Darwin") OR
     (${CMAKE_SYSTEM_NAME} STREQUAL "Linux") OR
     (${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD") OR
-    (${CMAKE_SYSTEM_NAME} STREQUAL "DragonFly"))
-    find_package(ZLIB)
+    (${CMAKE_SYSTEM_NAME} STREQUAL "DragonFly") OR
+    (${CMAKE_SYSTEM_NAME} STREQUAL "Windows"))
+    find_package(ZLIB QUIET)
+    if (NOT ZLIB_FOUND AND AVM_FETCH_ZLIB)
+        message(STATUS "ZLIB not found; fetching zlib via FetchContent")
+        include(FetchContent)
+        set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            zlib
+            GIT_REPOSITORY https://github.com/madler/zlib.git
+            GIT_TAG v1.3.1
+            GIT_SHALLOW TRUE
+        )
+        FetchContent_MakeAvailable(zlib)
+        # madler zlib creates target 'zlib' / 'zlibstatic'
+        if (TARGET zlibstatic)
+            add_library(ZLIB::ZLIB ALIAS zlibstatic)
+        elseif (TARGET zlib)
+            add_library(ZLIB::ZLIB ALIAS zlib)
+        endif()
+        set(ZLIB_FOUND TRUE)
+        set(ZLIB_LIBRARIES ZLIB::ZLIB)
+    endif()
     if (ZLIB_FOUND)
         target_compile_definitions(libAtomVM PRIVATE WITH_ZLIB)
-        target_link_libraries(libAtomVM PUBLIC ${ZLIB_LIBRARIES})
-    endif(ZLIB_FOUND)
+        if (TARGET ZLIB::ZLIB)
+            target_link_libraries(libAtomVM PUBLIC ZLIB::ZLIB)
+        else()
+            target_link_libraries(libAtomVM PUBLIC ${ZLIB_LIBRARIES})
+            if (ZLIB_INCLUDE_DIRS)
+                target_include_directories(libAtomVM PRIVATE ${ZLIB_INCLUDE_DIRS})
+            endif()
+        endif()
+        message(STATUS "zlib enabled (WITH_ZLIB)")
+    else()
+        message(STATUS "zlib not found; compressed beams / zlib NIFs disabled")
+    endif()
 endif()
 
 function(gperf_generate input output)

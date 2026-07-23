@@ -240,6 +240,7 @@ if (-not $SkipTests) {
         if (Test-Path $testErlang) {
             Write-Host "==> test-erlang (AtomVM interpreter suite)" -ForegroundColor Cyan
             # Modules that still AV or need SMP/time/TZ/unicode edge fixes on Windows MVP.
+            # Crypto/zlib should pass when MbedTLS + zlib are enabled (default FetchContent).
             $skip = @(
                 "prime_smp",
                 "datetime",
@@ -254,8 +255,8 @@ if (-not $SkipTests) {
             if ($teExit -eq 0) {
                 Write-Host "test-erlang: all executed modules OK" -ForegroundColor Green
             } elseif ($teExit -eq 1) {
-                # Expect residual failures without zlib/mbedtls (crypto/compress/base64/maps edge cases).
-                Write-Warning "test-erlang completed with FAILED modules (often missing zlib/mbedtls); treating as soft for host MVP"
+                # Residual failures should be rare once zlib/mbedtls are present; still soft-report.
+                Write-Warning "test-erlang completed with FAILED modules (review log); not aborting CI"
             } else {
                 throw "test-erlang aborted with exit code $teExit (access violation or unexpected)"
             }

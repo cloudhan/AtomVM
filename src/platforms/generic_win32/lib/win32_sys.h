@@ -25,7 +25,16 @@
 #include "sys.h"
 #include "term_typedef.h"
 
+#include <stdbool.h>
 #include <stdint.h>
+
+#ifdef ATOMVM_HAS_MBEDTLS
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
+#ifndef AVM_NO_SMP
+#include "smp.h"
+#endif
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,6 +53,17 @@ struct EventListener
 struct GenericWin32PlatformData
 {
     int64_t qpc_frequency; /* QueryPerformanceFrequency */
+
+#ifdef ATOMVM_HAS_MBEDTLS
+#ifndef AVM_NO_SMP
+    Mutex *entropy_mutex;
+    Mutex *random_mutex;
+#endif
+    mbedtls_entropy_context entropy_ctx;
+    bool entropy_is_initialized;
+    mbedtls_ctr_drbg_context random_ctx;
+    bool random_is_initialized;
+#endif
 };
 
 #ifdef __cplusplus

@@ -30,8 +30,18 @@
 #include "globalcontext.h"
 #include "iff.h"
 #include "module.h"
+#include "smp.h"
 #include "synclist.h"
 #include "utils.h"
+
+#ifdef ATOMVM_HAS_MBEDTLS
+#if defined(MBEDTLS_VERSION_NUMBER) && (MBEDTLS_VERSION_NUMBER >= 0x03000000)
+#include <mbedtls/build_info.h>
+#else
+#include <mbedtls/config.h>
+#endif
+#include "sys_mbedtls.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +63,7 @@ void sys_init_platform(GlobalContext *glb)
         fprintf(stderr, "Out of memory initializing Windows platform\n");
         AVM_ABORT();
     }
+    memset(platform, 0, sizeof(*platform));
 
     LARGE_INTEGER freq;
     if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0) {
@@ -61,12 +72,41 @@ void sys_init_platform(GlobalContext *glb)
         AVM_ABORT();
     }
     platform->qpc_frequency = freq.QuadPart;
+
+#if ATOMVM_HAS_MBEDTLS
+#ifndef AVM_NO_SMP
+    platform->entropy_mutex = smp_mutex_create();
+    if (IS_NULL_PTR(platform->entropy_mutex)) {
+        AVM_ABORT();
+    }
+    platform->random_mutex = smp_mutex_create();
+    if (IS_NULL_PTR(platform->random_mutex)) {
+        AVM_ABORT();
+    }
+#endif
+    platform->entropy_is_initialized = false;
+    platform->random_is_initialized = false;
+#endif
+
     glb->platform_data = platform;
 }
 
 void sys_free_platform(GlobalContext *glb)
 {
-    free(glb->platform_data);
+    struct GenericWin32PlatformData *platform = glb->platform_data;
+#if ATOMVM_HAS_MBEDTLS
+#if !defined(AVM_NO_SMP)
+    smp_mutex_destroy(platform->entropy_mutex);
+    smp_mutex_destroy(platform->random_mutex);
+#endif
+    if (platform->random_is_initialized) {
+        mbedtls_ctr_drbg_free(&platform->random_ctx);
+    }
+    if (platform->entropy_is_initialized) {
+        mbedtls_entropy_free(&platform->entropy_ctx);
+    }
+#endif
+    free(platform);
     glb->platform_data = NULL;
 }
 
@@ -286,3 +326,61 @@ term sys_get_info(Context *ctx, term key)
     UNUSED(key);
     return UNDEFINED_ATOM;
 }
+
+#ifdef ATOMVM_HAS_MBEDTLS
+int sys_mbedtls_entropy_func(void *entropy, unsigned char *buf, size_t size)
+{
+#ifndef MBEDTLS_THREADING_C
+    struct GenericWin32PlatformData *platform
+        = CONTAINER_OF(entropy, struct GenericWin32PlatformData, entropy_ctx);
+    SMP_MUTEX_LOCK(platform->entropy_mutex);
+    int result = mbedtls_entropy_func(entropy, buf, size);
+    SMP_MUTEX_UNLOCK(platform->entropy_mutex);
+    return result;
+#else
+    return mbedtls_entropy_func(entropy, buf, size);
+#endif
+}
+
+mbedtls_entropy_context *sys_mbedtls_get_entropy_context_lock(GlobalContext *global)
+{
+    struct GenericWin32PlatformData *platform = global->platform_data;
+    SMP_MUTEX_LOCK(platform->entropy_mutex);
+    if (!platform->entropy_is_initialized) {
+        mbedtls_entropy_init(&platform->entropy_ctx);
+        platform->entropy_is_initialized = true;
+    }
+    return &platform->entropy_ctx;
+}
+
+void sys_mbedtls_entropy_context_unlock(GlobalContext *global)
+{
+    struct GenericWin32PlatformData *platform = global->platform_data;
+    SMP_MUTEX_UNLOCK(platform->entropy_mutex);
+}
+
+mbedtls_ctr_drbg_context *sys_mbedtls_get_ctr_drbg_context_lock(GlobalContext *global)
+{
+    struct GenericWin32PlatformData *platform = global->platform_data;
+    SMP_MUTEX_LOCK(platform->random_mutex);
+    if (!platform->random_is_initialized) {
+        mbedtls_ctr_drbg_init(&platform->random_ctx);
+        mbedtls_entropy_context *entropy_ctx = sys_mbedtls_get_entropy_context_lock(global);
+        sys_mbedtls_entropy_context_unlock(global);
+        const char *seed = "AtomVM Mbed-TLS initial seed.";
+        int seed_err = mbedtls_ctr_drbg_seed(&platform->random_ctx, sys_mbedtls_entropy_func,
+            entropy_ctx, (const unsigned char *) seed, strlen(seed));
+        if (UNLIKELY(seed_err != 0)) {
+            abort();
+        }
+        platform->random_is_initialized = true;
+    }
+    return &platform->random_ctx;
+}
+
+void sys_mbedtls_ctr_drbg_context_unlock(GlobalContext *global)
+{
+    struct GenericWin32PlatformData *platform = global->platform_data;
+    SMP_MUTEX_UNLOCK(platform->random_mutex);
+}
+#endif

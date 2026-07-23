@@ -52,3 +52,81 @@ endif()
 
 target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC libAtomVM)
 target_include_directories(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+# MbedTLS: prefer system/vcpkg package; otherwise fetch (default on Windows).
+option(AVM_FETCH_MBEDTLS "Fetch MbedTLS via FetchContent when find_package fails" ${WIN32})
+include(MbedTLS)
+if (NOT MbedTLS_FOUND AND AVM_FETCH_MBEDTLS)
+    message(STATUS "MbedTLS not found; fetching via FetchContent (v3.6.3.1)")
+    set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+    set(ENABLE_EXPORTS OFF CACHE BOOL "" FORCE)
+    include(FetchMbedTLS)
+    # FetchContent creates mbedcrypto/mbedtls/mbedx509 (+ aliases on recent mbedtls).
+    if (TARGET MbedTLS::mbedtls)
+        set(MbedTLS_FOUND TRUE)
+    elseif (TARGET mbedtls)
+        add_library(MbedTLS::mbedtls ALIAS mbedtls)
+        if (TARGET mbedcrypto AND NOT TARGET MbedTLS::mbedcrypto)
+            add_library(MbedTLS::mbedcrypto ALIAS mbedcrypto)
+        endif()
+        if (TARGET mbedx509 AND NOT TARGET MbedTLS::mbedx509)
+            add_library(MbedTLS::mbedx509 ALIAS mbedx509)
+        endif()
+        set(MbedTLS_FOUND TRUE)
+    endif()
+endif()
+
+if (MbedTLS_FOUND)
+    # Prefer namespaced targets; fall back to raw FetchContent target names.
+    if (TARGET MbedTLS::mbedtls)
+        target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC MbedTLS::mbedtls)
+        set(_avm_mbedcrypto_for_check MbedTLS::mbedcrypto)
+    else()
+        target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC mbedtls)
+        set(_avm_mbedcrypto_for_check mbedcrypto)
+    endif()
+    target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC ATOMVM_HAS_MBEDTLS)
+    # otp_ssl requires otp_socket platform headers/backends; sockets are not on
+    # Windows MVP yet. Ship crypto NIFs without SSL transport.
+    target_sources(libAtomVM${PLATFORM_LIB_SUFFIX}
+        PRIVATE
+        ../../../libAtomVM/otp_crypto.c
+        ../../../libAtomVM/otp_crypto.h
+    )
+    # PSA: try_compile often fails with ALIAS/imported deps; for FetchContent mbedtls 3.x
+    # PSA is enabled by default — set explicitly when using fetched tree.
+    set(HAVE_PSA_CRYPTO FALSE)
+    if (TARGET ${_avm_mbedcrypto_for_check})
+        get_target_property(_mbed_incs ${_avm_mbedcrypto_for_check} INTERFACE_INCLUDE_DIRECTORIES)
+        if (_mbed_incs)
+            include(CheckCSourceCompiles)
+            set(CMAKE_REQUIRED_INCLUDES ${_mbed_incs})
+            set(CMAKE_REQUIRED_LIBRARIES ${_avm_mbedcrypto_for_check})
+            check_c_source_compiles("
+                #include <mbedtls/version.h>
+                #ifndef MBEDTLS_PSA_CRYPTO_C
+                #error PSA Crypto not available
+                #endif
+                int main(void) { return 0; }
+            " HAVE_PSA_CRYPTO)
+            unset(CMAKE_REQUIRED_LIBRARIES)
+            unset(CMAKE_REQUIRED_INCLUDES)
+        endif()
+    endif()
+    if (NOT HAVE_PSA_CRYPTO AND AVM_FETCH_MBEDTLS)
+        # Fetched mbedtls v3.6 enables PSA in default config.
+        set(HAVE_PSA_CRYPTO TRUE)
+        message(STATUS "Assuming PSA Crypto for fetched MbedTLS 3.x")
+    endif()
+    if (HAVE_PSA_CRYPTO)
+        target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC HAVE_PSA_CRYPTO)
+        message(STATUS "MbedTLS PSA Crypto available")
+    else()
+        message(STATUS "MbedTLS found without PSA Crypto (some crypto NIFs limited)")
+    endif()
+    unset(_avm_mbedcrypto_for_check)
+else()
+    message(WARNING "Could NOT find MbedTLS; crypto/ssl modules disabled on Windows. "
+        "Install MbedTLS 3.x, set MBEDTLS_ROOT_DIR, or enable AVM_FETCH_MBEDTLS.")
+endif()
