@@ -8,7 +8,10 @@
 
 /*
  * POSIX-ish helpers missing from the MSVC CRT, used by portable libAtomVM code.
+ * Prototypes are declared in utils.h under #if defined(_WIN32).
  */
+
+#include "utils.h"
 
 #include <stdio.h>
 #include <stdlib.h>

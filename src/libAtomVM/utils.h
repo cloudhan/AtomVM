@@ -72,6 +72,33 @@ extern "C" {
 #define AVM_BIG_ENDIAN 1
 #endif
 
+/*
+ * Portable libAtomVM sources (intn, term, bitstring, …) gate on GCC-style
+ * __BYTE_ORDER__ / __ORDER_*_ENDIAN__. MSVC does not define those; provide
+ * them whenever we already know the host endianness so LE paths are compiled.
+ */
+#if defined(AVM_LITTLE_ENDIAN)
+#ifndef __ORDER_LITTLE_ENDIAN__
+#define __ORDER_LITTLE_ENDIAN__ 1234
+#endif
+#ifndef __ORDER_BIG_ENDIAN__
+#define __ORDER_BIG_ENDIAN__ 4321
+#endif
+#ifndef __BYTE_ORDER__
+#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__
+#endif
+#elif defined(AVM_BIG_ENDIAN)
+#ifndef __ORDER_LITTLE_ENDIAN__
+#define __ORDER_LITTLE_ENDIAN__ 1234
+#endif
+#ifndef __ORDER_BIG_ENDIAN__
+#define __ORDER_BIG_ENDIAN__ 4321
+#endif
+#ifndef __BYTE_ORDER__
+#define __BYTE_ORDER__ __ORDER_BIG_ENDIAN__
+#endif
+#endif
+
 #if defined(AVM_LITTLE_ENDIAN)
 
 #if defined(__GNUC__)
@@ -1091,6 +1118,24 @@ typedef enum
  */
 int int64_parse_ascii_buf(const char buf[], size_t buf_len, unsigned int base,
     buf_to_int64_options_t options, int64_t *out);
+
+/*
+ * MSVC CRT lacks several POSIX helpers used by portable libAtomVM code.
+ * Implementations live in platforms/generic_win32/lib/win32_compat.c.
+ * Prototypes must be visible at every call site: without them, MSVC assumes
+ * int return and sign-extends pointer results (movsxd), which corrupts
+ * memmem/gmtime_r results and causes access violations.
+ */
+#if defined(_WIN32)
+#include <time.h>
+
+void bzero(void *s, size_t n);
+struct tm *gmtime_r(const time_t *timer, struct tm *buf);
+struct tm *localtime_r(const time_t *timer, struct tm *buf);
+void *memmem(const void *haystack, size_t haystacklen, const void *needle, size_t needlelen);
+int setenv(const char *name, const char *value, int overwrite);
+int unsetenv(const char *name);
+#endif
 
 #ifdef __cplusplus
 }

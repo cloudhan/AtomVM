@@ -239,32 +239,35 @@ if (-not $SkipTests) {
         $testErlang = Join-Path $buildPath "tests\test-erlang.exe"
         if (Test-Path $testErlang) {
             Write-Host "==> test-erlang (AtomVM interpreter suite)" -ForegroundColor Cyan
-            # Modules that still AV or need SMP/time/TZ/unicode edge fixes on Windows MVP.
-            # Crypto/zlib should pass when MbedTLS + zlib are enabled (default FetchContent).
+            # Intentional Windows MVP gaps only:
+            #   prime_smp          — SMP disabled on Windows host
+            #   datetime           — IANA TZ names (Europe/Paris) need a TZ DB; CRT localtime does not
+            #   test_binary_to_term — test_encode_resource uses socket:open (no sockets yet)
             $skip = @(
                 "prime_smp",
                 "datetime",
-                "test_system_time",
-                "test_port_to_list",
-                "test_binary_split",
-                "test_binary_replace",
-                "test_fun_to_list"
+                "test_binary_to_term"
             ) -join ","
             & $testErlang -s $skip
             $teExit = $LASTEXITCODE
             if ($teExit -eq 0) {
                 Write-Host "test-erlang: all executed modules OK" -ForegroundColor Green
-            } elseif ($teExit -eq 1) {
-                # Residual failures should be rare once zlib/mbedtls are present; still soft-report.
-                Write-Warning "test-erlang completed with FAILED modules (review log); not aborting CI"
             } else {
-                throw "test-erlang aborted with exit code $teExit (access violation or unexpected)"
+                # Exit 1 = FAILED modules; negative / large = native crash (e.g. 0xC0000005).
+                throw "test-erlang failed with exit code $teExit (expected 0; intentional skips: $skip)"
             }
         } else {
             throw "test-erlang.exe missing"
         }
 
-        # Lib suites under AtomVM. alisp/etest should pass; estdlib/eavmlib soft (sockets/posix).
+        # Lib suites under AtomVM.
+        # Soft suites may return non-zero for missing sockets/posix modules, but must not crash.
+        function Test-IsNativeCrash {
+            param([int]$Code)
+            # Win32 access violation 0xC0000005 = -1073741819; other NTSTATUS abort codes < -1000000
+            return ($Code -eq -1073741819) -or ($Code -lt -1000000) -or ($Code -gt 1000000)
+        }
+
         $libSuites = @(
             @{ Name = "test_alisp"; Soft = $false },
             @{ Name = "test_etest"; Soft = $false },
@@ -282,11 +285,15 @@ if (-not $SkipTests) {
             }
             Write-Host "==> $($suite.Name).avm (Soft=$($suite.Soft))" -ForegroundColor Cyan
             & $atomvm $avm.FullName $atomvmlib.FullName
-            if ($LASTEXITCODE -ne 0) {
+            $suiteExit = $LASTEXITCODE
+            if ($suiteExit -ne 0) {
+                if (Test-IsNativeCrash $suiteExit) {
+                    throw "$($suite.Name) native crash (exit $suiteExit) — not allowed"
+                }
                 if ($suite.Soft) {
-                    Write-Warning "$($suite.Name) failed with exit code $LASTEXITCODE (soft: sockets/posix/ssl not on Windows MVP)"
+                    Write-Warning "$($suite.Name) failed with exit code $suiteExit (soft: sockets/posix/ssl not on Windows MVP)"
                 } else {
-                    throw "$($suite.Name) failed with exit code $LASTEXITCODE"
+                    throw "$($suite.Name) failed with exit code $suiteExit"
                 }
             } else {
                 Write-Host "$($suite.Name) OK" -ForegroundColor Green

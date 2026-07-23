@@ -76,17 +76,28 @@ static inline int atomvm_add_overflow(avm_int_t a, avm_int_t b, avm_int_t *res)
     return ((sum > MAX_NOT_BOXED_INT) || (sum < MIN_NOT_BOXED_INT));
 }
 
-static inline int atomvm_add_overflow_int(avm_int_t a, avm_int_t b, avm_int_t *res)
-{
-    avm_int64_t sum = (avm_int64_t) a + (avm_int64_t) b;
-    *res = sum;
-    return ((sum < AVM_INT_MIN) || (sum > AVM_INT_MAX));
-}
-
 static inline int atomvm_add_overflow_int64(avm_int64_t a, avm_int64_t b, avm_int64_t *res)
 {
+    // Portable overflow check (MSVC lacks __builtin_add_overflow).
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+        return 1;
+    }
     *res = a + b;
     return 0;
+}
+
+static inline int atomvm_add_overflow_int(avm_int_t a, avm_int_t b, avm_int_t *res)
+{
+#if AVM_INT_MAX == INT64_MAX
+    avm_int64_t sum;
+    int ovf = atomvm_add_overflow_int64((avm_int64_t) a, (avm_int64_t) b, &sum);
+    *res = (avm_int_t) sum;
+    return ovf;
+#else
+    avm_int64_t sum = (avm_int64_t) a + (avm_int64_t) b;
+    *res = (avm_int_t) sum;
+    return ((sum < AVM_INT_MIN) || (sum > AVM_INT_MAX));
+#endif
 }
 #endif
 
@@ -105,18 +116,27 @@ static inline int atomvm_sub_overflow(avm_int_t a, avm_int_t b, avm_int_t *res)
     return ((diff > MAX_NOT_BOXED_INT) || (diff < MIN_NOT_BOXED_INT));
 }
 
-static inline int atomvm_sub_overflow_int(avm_int_t a, avm_int_t b, avm_int_t *res)
-{
-    avm_int64_t diff = (avm_int64_t) a - (avm_int64_t) b;
-    *res = diff;
-    return ((diff > AVM_INT_MAX) || (diff < AVM_INT_MIN));
-}
-
 static inline int atomvm_sub_overflow_int64(avm_int64_t a, avm_int64_t b, avm_int64_t *res)
 {
-    avm_int64_t diff = a - b;
-    *res = diff;
+    if ((b > 0 && a < INT64_MIN + b) || (b < 0 && a > INT64_MAX + b)) {
+        return 1;
+    }
+    *res = a - b;
     return 0;
+}
+
+static inline int atomvm_sub_overflow_int(avm_int_t a, avm_int_t b, avm_int_t *res)
+{
+#if AVM_INT_MAX == INT64_MAX
+    avm_int64_t diff;
+    int ovf = atomvm_sub_overflow_int64((avm_int64_t) a, (avm_int64_t) b, &diff);
+    *res = (avm_int_t) diff;
+    return ovf;
+#else
+    avm_int64_t diff = (avm_int64_t) a - (avm_int64_t) b;
+    *res = (avm_int_t) diff;
+    return ((diff > AVM_INT_MAX) || (diff < AVM_INT_MIN));
+#endif
 }
 #endif
 
@@ -125,24 +145,47 @@ static inline int atomvm_sub_overflow_int64(avm_int64_t a, avm_int64_t b, avm_in
 #define BUILTIN_MUL_OVERFLOW_INT atomvm_mul_overflow_int
 #define BUILTIN_MUL_OVERFLOW_INT64 atomvm_mul_overflow_int64
 
-static inline int atomvm_mul_overflow_int(avm_int_t a, avm_int_t b, avm_int_t *res)
-{
-    avm_int64_t mul = (avm_int64_t) a * (avm_int64_t) b;
-    *res = mul;
-    return ((mul < AVM_INT_MIN) || (mul > AVM_INT_MAX));
-}
-
 static inline int atomvm_mul_overflow_int64(avm_int64_t a, avm_int64_t b, avm_int64_t *res)
 {
-    if ((a == 0) || (b == 0)) {
-        *res = 0;
-        return 0;
-
-    } else {
-        avm_int64_t mul_res = a * b;
-        *res = mul_res;
-        return a != mul_res / b;
+    // Portable overflow check without signed multiply UB (needed on MSVC where
+    // avm_int_t is 64-bit and the old "cast to int64" path never reported overflow).
+    if (a > 0) {
+        if (b > 0) {
+            if (a > INT64_MAX / b) {
+                return 1;
+            }
+        } else if (b < 0) {
+            if (b < INT64_MIN / a) {
+                return 1;
+            }
+        }
+    } else if (a < 0) {
+        if (b > 0) {
+            if (a < INT64_MIN / b) {
+                return 1;
+            }
+        } else if (b < 0) {
+            if (a < INT64_MAX / b) {
+                return 1;
+            }
+        }
     }
+    *res = a * b;
+    return 0;
+}
+
+static inline int atomvm_mul_overflow_int(avm_int_t a, avm_int_t b, avm_int_t *res)
+{
+#if AVM_INT_MAX == INT64_MAX
+    avm_int64_t mul;
+    int ovf = atomvm_mul_overflow_int64((avm_int64_t) a, (avm_int64_t) b, &mul);
+    *res = (avm_int_t) mul;
+    return ovf;
+#else
+    avm_int64_t mul = (avm_int64_t) a * (avm_int64_t) b;
+    *res = (avm_int_t) mul;
+    return ((mul < AVM_INT_MIN) || (mul > AVM_INT_MAX));
+#endif
 }
 
 static inline int atomvm_mul_overflow(avm_int_t a, avm_int_t b, avm_int_t *res)

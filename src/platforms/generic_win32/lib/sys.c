@@ -167,7 +167,10 @@ void sys_time(struct timespec *t)
     /* 100ns intervals between Windows epoch (1601) and Unix epoch (1970). */
     static const uint64_t kEpochDiff = 116444736000000000ULL;
     FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
+    /* Precise API (Win8+) — GetSystemTimeAsFileTime is often ~15ms coarse and
+     * makes erlang:system_time(microsecond|nanosecond) appear stuck across a
+     * 1ms sleep (test_system_time flaky). */
+    GetSystemTimePreciseAsFileTime(&ft);
     ULARGE_INTEGER uli;
     uli.LowPart = ft.dwLowDateTime;
     uli.HighPart = ft.dwHighDateTime;
