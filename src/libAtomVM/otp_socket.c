@@ -1900,7 +1900,7 @@ static term nif_socket_accept(Context *ctx, int argc, term argv[])
     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
     if (UNLIKELY(fd == -1 || fd == CLOSED_FD)) {
         int err = otp_socket_os_errno();
-        if (err != EAGAIN) {
+        if (!otp_socket_os_is_would_block(err)) {
             AVM_LOGI(TAG, "Unable to accept on socket %i.  errno=%i", rsrc_obj->fd, (int) err);
         }
         term reason = (err == ECONNABORTED) ? CLOSED_ATOM : posix_errno_to_term(err, global);
@@ -1911,6 +1911,15 @@ static term nif_socket_accept(Context *ctx, int argc, term argv[])
             otp_socket_os_close(fd);
             return make_errno_tuple(ctx);
         }
+#if defined(_WIN32)
+        /* Listening sockets may be created with SO_LINGER{on,0}; on Windows
+         * that can be inherited and turns close() into RST, dropping unsent
+         * data (breaks accept/send/recv tests). Clear linger on accept. */
+        {
+            struct linger sl = { .l_onoff = 0, .l_linger = 0 };
+            (void) setsockopt(fd, SOL_SOCKET, SO_LINGER, (const void *) &sl, sizeof(sl));
+        }
+#endif
         struct SocketResource *conn_rsrc_obj = enif_alloc_resource(socket_resource_type, sizeof(struct SocketResource));
         conn_rsrc_obj->fd = fd;
         conn_rsrc_obj->selecting_process_id = INVALID_PROCESS_ID;
@@ -2045,9 +2054,21 @@ static ssize_t do_socket_recv(struct SocketResource *rsrc_obj, uint8_t *buf, siz
         return SocketClosed;
     }
     if (res < 0) {
-        if (otp_socket_os_errno() == EAGAIN || errno == EWOULDBLOCK) {
+        int sock_err = otp_socket_os_errno();
+        if (otp_socket_os_is_would_block(sock_err)) {
             return SocketWouldBlock;
         }
+#ifdef EMSGSIZE
+        /* Winsock: UDP/datagram larger than buffer fills buf and returns
+         * WSAEMSGSIZE; excess is discarded. Treat as truncated success so
+         * otp rcvbuf semantics match Unix. */
+        if (sock_err == EMSGSIZE) {
+            if (from) {
+                /* addr was filled by recvfrom before the error. */
+            }
+            return (ssize_t) len;
+        }
+#endif
         return SocketOtherError;
     }
     return res;
@@ -2153,13 +2174,18 @@ static term nif_socket_recv_with_peek(Context *ctx, term resource_term, struct S
     ssize_t res = recvfrom(rsrc_obj->fd, NULL, rsrc_obj->buf_size, MSG_PEEK | flags, NULL, NULL);
     TRACE("%li bytes available.\n", (long int) res);
     if (res < 0) {
-        if (otp_socket_os_errno() == EAGAIN) {
+        int peek_err = otp_socket_os_errno();
+        if (otp_socket_os_is_would_block(peek_err)) {
             return make_error_tuple(TIMEOUT_ATOM, ctx);
-        } else if (otp_socket_os_errno() == ECONNRESET) {
+        } else if (peek_err == ECONNRESET
+#ifdef ECONNABORTED
+            || peek_err == ECONNABORTED
+#endif
+        ) {
             TRACE("Peer closed connection.\n");
             return make_error_tuple(CLOSED_ATOM, ctx);
         }
-        AVM_LOGI(TAG, "Unable to receive data on fd %i.  errno=%i", rsrc_obj->fd, otp_socket_os_errno());
+        AVM_LOGI(TAG, "Unable to receive data on fd %i.  errno=%i", rsrc_obj->fd, peek_err);
         return make_errno_tuple(ctx);
     } else if (res == 0) {
         TRACE("Peer closed socket %i.\n", rsrc_obj->fd);
@@ -2239,13 +2265,18 @@ static term nif_socket_recv_without_peek(Context *ctx, term resource_term, struc
         if (res < 0) {
             int err = otp_socket_os_errno();
             free(buffer);
-            if (err == ECONNRESET) {
+            if (err == ECONNRESET
+#ifdef ECONNABORTED
+                || err == ECONNABORTED
+#endif
+            ) {
                 TRACE("Peer closed connection.\n");
                 return make_error_tuple(CLOSED_ATOM, ctx);
-            } else if (err == EAGAIN) {
+            } else if (otp_socket_os_is_would_block(err)) {
+                /* OTP socket API: zero-timeout / nonblocking empty recv -> timeout */
                 return make_error_tuple(TIMEOUT_ATOM, ctx);
             } else {
-                TRACE("Unable to read data on socket %i.  errno=%i\n", rsrc_obj->fd, otp_socket_os_errno());
+                TRACE("Unable to read data on socket %i.  errno=%i\n", rsrc_obj->fd, err);
             }
 
             return make_errno_tuple(ctx);
@@ -2462,10 +2493,15 @@ static ssize_t do_socket_send(struct SocketResource *rsrc_obj, const uint8_t *bu
         sent_data = send(rsrc_obj->fd, buf, len, 0);
     }
     if (sent_data < 0) {
-        if (otp_socket_os_errno() == EAGAIN || errno == EWOULDBLOCK) {
+        int sock_err = otp_socket_os_errno();
+        if (otp_socket_os_is_would_block(sock_err)) {
             return SocketWouldBlock;
         }
-        if (otp_socket_os_errno() == EBADF || errno == ECONNRESET) {
+        if (sock_err == EBADF || sock_err == ECONNRESET
+#ifdef ECONNABORTED
+            || sock_err == ECONNABORTED
+#endif
+        ) {
             return SocketClosed;
         }
         return SocketOtherError;

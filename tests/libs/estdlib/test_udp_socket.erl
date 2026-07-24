@@ -30,8 +30,15 @@ test() ->
     ok = test_setopt_getopt(),
     % Workaround for image limitation on CI
     % https://github.com/actions/runner-images/issues/10924
+    % On Windows host there is no posix subprocess/uname; run multicast.
     Platform = erlang:system_info(machine),
-    System = execute_command(Platform, "uname -s"),
+    System =
+        try
+            execute_command(Platform, "uname -s")
+        catch
+            _:_ ->
+                ""
+        end,
     TestMulticast =
         case System of
             "Darwin\n" ->

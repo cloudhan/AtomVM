@@ -70,6 +70,15 @@ static inline int otp_socket_os_errno(void)
     return errno;
 }
 
+static inline bool otp_socket_os_is_would_block(int err)
+{
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+    return err == EAGAIN || err == EWOULDBLOCK;
+#else
+    return err == EAGAIN;
+#endif
+}
+
 #ifdef __cplusplus
 }
 #endif

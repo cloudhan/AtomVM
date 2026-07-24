@@ -178,6 +178,41 @@ term posix_errno_to_term(int err, GlobalContext *glb)
         case ENOTEMPTY:
             result = globalcontext_make_atom(glb, ATOM_STR("\x9", "enotempty"));
             break;
+#ifdef ECONNRESET
+        case ECONNRESET:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xA", "econnreset"));
+            break;
+#endif
+#ifdef ECONNABORTED
+        case ECONNABORTED:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xC", "econnaborted"));
+            break;
+#endif
+#ifdef ECONNREFUSED
+        case ECONNREFUSED:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xB", "econnrefused"));
+            break;
+#endif
+#ifdef EINPROGRESS
+        case EINPROGRESS:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xA", "einprogress"));
+            break;
+#endif
+#ifdef ETIMEDOUT
+        case ETIMEDOUT:
+            result = globalcontext_make_atom(glb, ATOM_STR("\x8", "etimedout"));
+            break;
+#endif
+#ifdef EADDRINUSE
+        case EADDRINUSE:
+            result = globalcontext_make_atom(glb, ATOM_STR("\x9", "eaddrinuse"));
+            break;
+#endif
+#ifdef ENOPROTOOPT
+        case ENOPROTOOPT:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xA", "enoprotoopt"));
+            break;
+#endif
         default:
             return term_from_int(err);
     }

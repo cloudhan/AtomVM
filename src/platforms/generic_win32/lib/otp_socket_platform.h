@@ -108,6 +108,18 @@ int otp_socket_os_errno(void);
  */
 void otp_socket_os_capture_error(void);
 
+/**
+ * @brief True if err is would-block / eagain (MSVC: EAGAIN!=EWOULDBLOCK).
+ */
+static inline bool otp_socket_os_is_would_block(int err)
+{
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+    return err == EAGAIN || err == EWOULDBLOCK;
+#else
+    return err == EAGAIN;
+#endif
+}
+
 #ifdef __cplusplus
 }
 #endif

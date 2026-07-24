@@ -65,6 +65,8 @@ static int map_wsa_to_errno(int wsa)
 #else
             return EOPNOTSUPP;
 #endif
+        case WSAEMSGSIZE:
+            return EMSGSIZE;
         case WSAEAFNOSUPPORT:
 #ifdef EAFNOSUPPORT
             return EAFNOSUPPORT;
