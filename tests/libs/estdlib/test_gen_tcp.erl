@@ -139,7 +139,13 @@ loop(Socket, I) ->
 
 test_listen_connect_parameters() ->
     ok = test_listen_connect_parameters(socket, socket),
-    ok = test_listen_connect_parameters(inet, inet),
+    case has_inet_port_driver() of
+        true ->
+            ok = test_listen_connect_parameters(inet, inet);
+        false ->
+            %% Windows host: no socket_driver port; gen_tcp defaults to socket NIF backend.
+            ok
+    end,
     ok.
 
 test_listen_connect_parameters(InetClientBackend, InetServerBackend) ->
@@ -405,8 +411,14 @@ test_connect_parameters([Test | TestOpts], IP, Host, Port, Results) ->
     test_connect_parameters(TestOpts, IP, Host, Port, [Results, IpResult, HostResult]).
 
 test_connect_bad_address() ->
-    InetTest = test_connect_bad_address(inet_backend, []),
     SocketTest = test_connect_bad_address(socket_backend, [{inet_backend, socket}]),
+    InetTest =
+        case has_inet_port_driver() of
+            true ->
+                test_connect_bad_address(inet_backend, []);
+            false ->
+                ok
+        end,
     Result = [InetTest, SocketTest],
     case Result of
         [ok, ok] ->
@@ -489,6 +501,12 @@ test_connect_bad_address(Tag, Opts) ->
         case gen_tcp:connect("foo.bar.flurtleblurb", 80, Opts) of
             {error, nxdomain} ->
                 ok;
+            {error, eaiagain} ->
+                ok;
+            {ok, Port3} ->
+                %% Some networks (incl. Windows DNS hijack) resolve nonsense names.
+                ok = gen_tcp:close(Port3),
+                ok;
             Error3 ->
                 {inet_unresolvable_test, Tag, unexpected, Error3}
         end,
@@ -505,3 +523,18 @@ test_tcp_double_close() ->
     ok = gen_tcp:close(Socket),
     {error, closed} = gen_tcp:recv(Socket, 512, 5000),
     ok.
+
+%% @private
+%% True when the legacy socket port driver (gen_tcp_inet) is available.
+has_inet_port_driver() ->
+    case erlang:system_info(machine) of
+        "ATOM" ->
+            case catch atomvm:platform() of
+                generic_win32 ->
+                    false;
+                _ ->
+                    true
+            end;
+        _ ->
+            true
+    end.
