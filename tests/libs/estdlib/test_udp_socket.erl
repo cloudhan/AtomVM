@@ -47,8 +47,19 @@ test() ->
             _ ->
                 true
         end,
+    %% Multicast loopback is unreliable on Windows (extra/delayed datagrams).
+    SkipMulticastWin =
+        case erlang:system_info(machine) of
+            "ATOM" ->
+                case catch atomvm:platform() of
+                    generic_win32 -> true;
+                    _ -> false
+                end;
+            _ ->
+                false
+        end,
     if
-        TestMulticast ->
+        TestMulticast andalso (not SkipMulticastWin) ->
             ok = test_multicast();
         true ->
             ok

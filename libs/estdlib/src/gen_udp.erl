@@ -184,9 +184,25 @@ controlling_process({?GEN_UDP_MONIKER, Socket, Module}, Pid) ->
 get_inet_backend_module(Options) ->
     case proplists:get_value(inet_backend, Options) of
         undefined ->
-            gen_udp_inet;
+            default_inet_backend_module();
         inet ->
             gen_udp_inet;
         socket ->
             gen_udp_socket
+    end.
+
+%% @private
+%% Prefer the socket NIF backend when the port-driver "socket" port is unavailable
+%% (Windows host MVP uses Winsock via otp_socket, not socket_driver).
+default_inet_backend_module() ->
+    case erlang:system_info(machine) of
+        "ATOM" ->
+            case catch atomvm:platform() of
+                generic_win32 ->
+                    gen_udp_socket;
+                _ ->
+                    gen_udp_inet
+            end;
+        _ ->
+            gen_udp_inet
     end.
