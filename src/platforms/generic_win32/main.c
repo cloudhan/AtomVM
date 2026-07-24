@@ -51,7 +51,7 @@ static void print_help(const char *program_name)
         "\n"
         "Windows MVP notes:\n"
         "  - Build with CMake + Ninja + MSVC only.\n"
-        "  - Single scheduler; Winsock2 sockets (WSAPoll); IOCP planned later.\n"
+        "  - Single scheduler; IOCP wait hub; sockets via WSAPoll + socket_driver.\n"
         "\n"
         "Example:\n"
         "\n"

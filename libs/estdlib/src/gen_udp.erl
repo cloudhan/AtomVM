@@ -192,8 +192,8 @@ get_inet_backend_module(Options) ->
     end.
 
 %% @private
-%% Prefer the socket NIF backend when the port-driver "socket" port is unavailable
-%% (Windows host MVP uses Winsock via otp_socket, not socket_driver).
+%% Prefer the socket NIF on Windows (parity with gen_tcp). Use `{inet_backend, inet}`
+%% for the socket_driver path. Unix defaults to inet.
 default_inet_backend_module() ->
     case erlang:system_info(machine) of
         "ATOM" ->
@@ -206,3 +206,4 @@ default_inet_backend_module() ->
         _ ->
             gen_udp_inet
     end.
+

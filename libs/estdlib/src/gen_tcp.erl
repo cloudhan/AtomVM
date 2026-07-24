@@ -250,8 +250,9 @@ get_inet_backend_module(Options) ->
     end.
 
 %% @private
-%% Prefer the socket NIF backend when the port-driver "socket" port is unavailable
-%% (Windows host MVP uses Winsock via otp_socket, not socket_driver).
+%% Prefer the socket NIF on Windows for broadest app compatibility (e.g. http_server
+%% active-mode edge cases under the port driver still need work). Explicit
+%% `{inet_backend, inet}` selects the Winsock socket_driver path. Unix defaults to inet.
 default_inet_backend_module() ->
     case erlang:system_info(machine) of
         "ATOM" ->
@@ -264,3 +265,4 @@ default_inet_backend_module() ->
         _ ->
             gen_tcp_inet
     end.
+

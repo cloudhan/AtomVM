@@ -25,6 +25,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
+#include <windows.h>
 
 #include "list.h"
 #include "sys.h"
@@ -45,7 +46,22 @@
 extern "C" {
 #endif
 
-/* MVP: no selectable listeners (sockets arrive with IOCP in a later phase). */
+/*
+ * Event model (L1):
+ *
+ * - IOCP is the wait / completion hub (GetQueuedCompletionStatus,
+ *   PostQueuedCompletionStatus for wake / future drivers).
+ * - enif_select / otp_socket NIF sockets stay on a readiness plane: WSAPoll.
+ *   They are NOT associated with the IOCP and do not use zero-byte WSARecv.
+ * - A given SOCKET lives in one plane only. Port drivers (L2) will use real
+ *   overlapped I/O on the completion plane; NIF sockets never share that path.
+ */
+
+/*
+ * Listeners (socket_driver): readiness via pollable SOCKET stored as int.
+ * L1 polls fd >= 0 with WSAPoll. L2 may later drive pure completion listeners
+ * (fd = -1) via Win32IocpOpListener.
+ */
 typedef int listener_event_t;
 
 struct EventListener
@@ -55,11 +71,34 @@ struct EventListener
     listener_event_t fd;
 };
 
+Context *socket_init(GlobalContext *global, term opts);
+
+/**
+ * @brief OVERLAPPED must be first so CONTAINER_OF from GQCS works.
+ */
+enum Win32IocpOpKind
+{
+    Win32IocpOpWake = 1, /* PostQueuedCompletionStatus from sys_signal */
+    Win32IocpOpListener = 2 /* future: socket_driver / port overlapped ops */
+};
+
+struct Win32IocpOp
+{
+    OVERLAPPED overlapped;
+    enum Win32IocpOpKind kind;
+    bool cancelled;
+    struct ListHead list_head;
+    /* L2: EventListener *listener; result fields; SOCKET; etc. */
+};
+
 struct GenericWin32PlatformData
 {
-    int64_t qpc_frequency; /* QueryPerformanceFrequency */
+    int64_t qpc_frequency;
 
-    /* WSAPoll set for enif_select (otp_socket). -1 means dirty / rebuild. */
+    HANDLE iocp;
+    struct ListHead pending_ops;
+
+    /* Readiness plane (enif_select): rebuild when dirty (-1). */
     int select_events_poll_count;
     WSAPOLLFD *poll_fds;
     size_t poll_fds_capacity;

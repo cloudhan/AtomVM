@@ -27,6 +27,7 @@ set(HEADER_FILES
     otp_socket_platform.h
     platform_defaultatoms.def
     platform_defaultatoms.h
+    socket_driver.h
     ../../../libAtomVM/sys.h
     ../../../libAtomVM/otp_net.h
     ../../../libAtomVM/otp_socket.h
@@ -35,7 +36,9 @@ set(HEADER_FILES
 set(SOURCE_FILES
     mapped_file.c
     otp_socket_platform.c
+    platform_defaultatoms.c
     platform_nifs.c
+    socket_driver.c
     sys.c
     win32_compat.c
     ../../../libAtomVM/inet.c

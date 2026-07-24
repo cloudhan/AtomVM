@@ -415,7 +415,7 @@ test_connect_bad_address() ->
     InetTest =
         case has_inet_port_driver() of
             true ->
-                test_connect_bad_address(inet_backend, []);
+                test_connect_bad_address(inet_backend, [{inet_backend, inet}]);
             false ->
                 ok
         end,
@@ -527,14 +527,4 @@ test_tcp_double_close() ->
 %% @private
 %% True when the legacy socket port driver (gen_tcp_inet) is available.
 has_inet_port_driver() ->
-    case erlang:system_info(machine) of
-        "ATOM" ->
-            case catch atomvm:platform() of
-                generic_win32 ->
-                    false;
-                _ ->
-                    true
-            end;
-        _ ->
-            true
-    end.
+    true.

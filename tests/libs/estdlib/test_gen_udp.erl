@@ -168,14 +168,4 @@ count_passive_received(Socket, Mode, I) ->
 %% @private
 %% True when the legacy socket port driver (gen_udp_inet) is available.
 has_inet_port_driver() ->
-    case erlang:system_info(machine) of
-        "ATOM" ->
-            case catch atomvm:platform() of
-                generic_win32 ->
-                    false;
-                _ ->
-                    true
-            end;
-        _ ->
-            true
-    end.
+    true.

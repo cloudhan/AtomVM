@@ -18,11 +18,6 @@
  * SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
  */
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
 #include "win32_sys.h"
 
 #include "avmpack.h"
@@ -33,10 +28,35 @@
 #include "otp_net.h"
 #include "otp_socket.h"
 #include "otp_socket_platform.h"
+#include "platform_defaultatoms.h"
 #include "resources.h"
 #include "smp.h"
+#include "socket_driver.h"
 #include "synclist.h"
 #include "utils.h"
+
+/* listeners.h requires these static helpers before inclusion. */
+static void event_listener_add_to_polling_set(struct EventListener *listener, GlobalContext *glb)
+{
+    UNUSED(listener);
+    /* Poll set is rebuilt every sys_poll_events entry. */
+    struct GenericWin32PlatformData *platform = glb->platform_data;
+    platform->select_events_poll_count = -1;
+}
+
+static void listener_event_remove_from_polling_set(listener_event_t event, GlobalContext *glb)
+{
+    UNUSED(event);
+    struct GenericWin32PlatformData *platform = glb->platform_data;
+    platform->select_events_poll_count = -1;
+}
+
+static bool event_listener_is_event(EventListener *listener, listener_event_t event)
+{
+    return listener->fd == event;
+}
+
+#include "listeners.h"
 
 #ifdef ATOMVM_HAS_MBEDTLS
 #if defined(MBEDTLS_VERSION_NUMBER) && (MBEDTLS_VERSION_NUMBER >= 0x03000000)
@@ -55,9 +75,75 @@
 // #define ENABLE_TRACE
 #include "trace.h"
 
-void platform_defaultatoms_init(GlobalContext *glb)
+/*
+ * L1 event loop:
+ * - IOCP hub: wait, wake (sys_signal), future driver completions.
+ * - Readiness plane: WSAPoll for enif_select / otp_socket (non-overlapped).
+ * NIF sockets are never CreateIoCompletionPort-associated.
+ */
+
+static bool win32_iocp_ops_pending(struct GenericWin32PlatformData *platform)
+{
+    return !list_is_empty(&platform->pending_ops);
+}
+
+/**
+ * @brief Dequeue one completion. Returns true if an op was consumed.
+ * @details Wake ops free and count as "work" so the scheduler re-runs.
+ * Listener ops (L2) will invoke handlers here.
+ */
+static bool win32_iocp_drain_one(GlobalContext *glb, struct GenericWin32PlatformData *platform,
+    DWORD timeout_ms)
 {
     UNUSED(glb);
+    DWORD transferred = 0;
+    ULONG_PTR key = 0;
+    OVERLAPPED *ov = NULL;
+    BOOL ok = GetQueuedCompletionStatus(platform->iocp, &transferred, &key, &ov, timeout_ms);
+    if (ov == NULL) {
+        return false;
+    }
+    UNUSED(ok);
+    UNUSED(key);
+    UNUSED(transferred);
+
+    struct Win32IocpOp *op = CONTAINER_OF(ov, struct Win32IocpOp, overlapped);
+    list_remove(&op->list_head);
+
+    switch (op->kind) {
+        case Win32IocpOpWake:
+            /* Scheduler interrupt only; no socket work. */
+            break;
+        case Win32IocpOpListener:
+            /* L2: dispatch EventListener handler from op payload. */
+            break;
+        default:
+            break;
+    }
+    free(op);
+    return true;
+}
+
+static void win32_iocp_drain_all_ready(GlobalContext *glb, struct GenericWin32PlatformData *platform)
+{
+    while (win32_iocp_drain_one(glb, platform, 0)) {
+    }
+}
+
+static void win32_poll_notify_selects(GlobalContext *glb, WSAPOLLFD *fds, size_t count, int nready)
+{
+    for (size_t i = 0; i < count && nready > 0; i++) {
+        short re = fds[i].revents;
+        if (re == 0) {
+            continue;
+        }
+        nready--;
+        bool is_read = (re & (POLLRDNORM | POLLHUP | POLLERR)) != 0;
+        bool is_write = (re & (POLLWRNORM | POLLERR)) != 0;
+        if (is_read || is_write) {
+            select_event_notify((ErlNifEvent) (intptr_t) fds[i].fd, is_read, is_write, glb);
+        }
+    }
 }
 
 void sys_init_platform(GlobalContext *glb)
@@ -68,6 +154,7 @@ void sys_init_platform(GlobalContext *glb)
         AVM_ABORT();
     }
     memset(platform, 0, sizeof(*platform));
+    list_init(&platform->pending_ops);
 
     LARGE_INTEGER freq;
     if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0) {
@@ -79,6 +166,14 @@ void sys_init_platform(GlobalContext *glb)
     platform->select_events_poll_count = -1;
     platform->poll_fds = NULL;
     platform->poll_fds_capacity = 0;
+
+    /* Completion / wait hub. NIF sockets are not associated with this port. */
+    platform->iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    if (platform->iocp == NULL) {
+        fprintf(stderr, "CreateIoCompletionPort failed: %lu\n", GetLastError());
+        free(platform);
+        AVM_ABORT();
+    }
 
     otp_socket_platform_init();
 
@@ -118,6 +213,26 @@ void sys_free_platform(GlobalContext *glb)
         mbedtls_entropy_free(&platform->entropy_ctx);
     }
 #endif
+    /* Drain posted wake/listener ops before closing the port. */
+    struct ListHead *item;
+    LIST_FOR_EACH (item, &platform->pending_ops) {
+        struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
+        op->cancelled = true;
+    }
+    for (int i = 0; i < 64 && win32_iocp_ops_pending(platform); i++) {
+        if (!win32_iocp_drain_one(glb, platform, 10)) {
+            break;
+        }
+    }
+    struct ListHead *tmp;
+    MUTABLE_LIST_FOR_EACH (item, tmp, &platform->pending_ops) {
+        struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
+        list_remove(&op->list_head);
+        free(op);
+    }
+    if (platform->iocp) {
+        CloseHandle(platform->iocp);
+    }
     free(platform->poll_fds);
     free(platform);
     glb->platform_data = NULL;
@@ -128,51 +243,78 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
     struct GenericWin32PlatformData *platform = glb->platform_data;
 
     if (timeout_ms == 0 && synclist_is_empty(&glb->select_events)
-        && synclist_is_empty(&glb->listeners)) {
+        && synclist_is_empty(&glb->listeners) && !win32_iocp_ops_pending(platform)) {
         return;
     }
 
-    int select_events_poll_count = platform->select_events_poll_count;
+    /* --- Readiness plane: rebuild WSAPoll set from select_events --- */
     struct ListHead *select_events = synclist_wrlock(&glb->select_events);
     size_t either_count = 0;
-    if (select_events_poll_count < 0) {
-        select_event_count_and_destroy_closed(select_events, NULL, NULL, &either_count, glb);
-        platform->select_events_poll_count = (int) either_count;
-        select_events_poll_count = (int) either_count;
-    } else {
-        either_count = (size_t) select_events_poll_count;
-    }
+    select_event_count_and_destroy_closed(select_events, NULL, NULL, &either_count, glb);
+    platform->select_events_poll_count = (int) either_count;
 
-    if (either_count > platform->poll_fds_capacity) {
-        WSAPOLLFD *grown = realloc(platform->poll_fds, either_count * sizeof(WSAPOLLFD));
-        if (IS_NULL_PTR(grown) && either_count > 0) {
+    size_t need_cap = either_count + 8;
+    if (need_cap > platform->poll_fds_capacity) {
+        WSAPOLLFD *grown = realloc(platform->poll_fds, need_cap * sizeof(WSAPOLLFD));
+        if (IS_NULL_PTR(grown) && need_cap > 0) {
             synclist_unlock(&glb->select_events);
             AVM_ABORT();
         }
         platform->poll_fds = grown;
-        platform->poll_fds_capacity = either_count;
+        platform->poll_fds_capacity = need_cap;
     }
 
-    size_t fd_index = 0;
+    size_t poll_index = 0;
     struct ListHead *item;
     LIST_FOR_EACH (item, select_events) {
         struct SelectEvent *select_event = GET_LIST_ENTRY(item, struct SelectEvent, head);
-        if (select_event->read || select_event->write) {
-            platform->poll_fds[fd_index].fd = (SOCKET) (uintptr_t) select_event->event;
-            platform->poll_fds[fd_index].events = 0;
-            if (select_event->read) {
-                platform->poll_fds[fd_index].events |= POLLRDNORM;
-            }
-            if (select_event->write) {
-                platform->poll_fds[fd_index].events |= POLLWRNORM;
-            }
-            platform->poll_fds[fd_index].revents = 0;
-            fd_index++;
+        if (!select_event->read && !select_event->write) {
+            continue;
         }
+        /* NIF sockets only: never CreateIoCompletionPort on these handles. */
+        platform->poll_fds[poll_index].fd = (SOCKET) (uintptr_t) select_event->event;
+        platform->poll_fds[poll_index].events = 0;
+        if (select_event->read) {
+            platform->poll_fds[poll_index].events |= POLLRDNORM;
+        }
+        if (select_event->write) {
+            platform->poll_fds[poll_index].events |= POLLWRNORM;
+        }
+        platform->poll_fds[poll_index].revents = 0;
+        poll_index++;
     }
     synclist_unlock(&glb->select_events);
 
-    if (fd_index == 0) {
+    /* Legacy non-IOCP listener fds (L2 drivers use completion ops instead). */
+    size_t listener_base = poll_index;
+    struct ListHead *listeners = synclist_rdlock(&glb->listeners);
+    LIST_FOR_EACH (item, listeners) {
+        EventListener *listener = GET_LIST_ENTRY(item, EventListener, listeners_list_head);
+        if (listener->fd >= 0) {
+            if (poll_index >= platform->poll_fds_capacity) {
+                size_t new_cap = platform->poll_fds_capacity ? platform->poll_fds_capacity * 2 : 8;
+                WSAPOLLFD *grown = realloc(platform->poll_fds, new_cap * sizeof(WSAPOLLFD));
+                if (IS_NULL_PTR(grown)) {
+                    synclist_unlock(&glb->listeners);
+                    AVM_ABORT();
+                }
+                platform->poll_fds = grown;
+                platform->poll_fds_capacity = new_cap;
+            }
+            platform->poll_fds[poll_index].fd = (SOCKET) (uintptr_t) listener->fd;
+            platform->poll_fds[poll_index].events = POLLRDNORM;
+            platform->poll_fds[poll_index].revents = 0;
+            poll_index++;
+        }
+    }
+    synclist_unlock(&glb->listeners);
+    size_t listener_count = poll_index - listener_base;
+    size_t select_poll_count = listener_base;
+
+    bool have_poll = poll_index > 0;
+    bool have_iocp = win32_iocp_ops_pending(platform);
+
+    if (!have_iocp && !have_poll) {
         if (timeout_ms == SYS_POLL_EVENTS_DO_NOT_WAIT) {
             return;
         }
@@ -186,32 +328,96 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
         return;
     }
 
-    INT timeout = (timeout_ms < 0) ? -1 : (INT) timeout_ms;
-    int nready = WSAPoll(platform->poll_fds, (ULONG) fd_index, timeout);
-    if (nready <= 0) {
-        return;
-    }
+    DWORD remaining = (timeout_ms < 0) ? INFINITE : (DWORD) timeout_ms;
 
-    for (size_t i = 0; i < fd_index && nready > 0; i++) {
-        short re = platform->poll_fds[i].revents;
-        if (re == 0) {
-            continue;
+    for (;;) {
+        bool iocp_work = false;
+        while (win32_iocp_drain_one(glb, platform, 0)) {
+            iocp_work = true;
         }
-        nready--;
-        bool is_read = (re & (POLLRDNORM | POLLHUP | POLLERR)) != 0;
-        bool is_write = (re & (POLLWRNORM | POLLERR)) != 0;
-        if (is_read || is_write) {
-            select_event_notify((ErlNifEvent) (intptr_t) platform->poll_fds[i].fd, is_read, is_write,
-                glb);
+
+        if (have_poll) {
+            int nready = WSAPoll(platform->poll_fds, (ULONG) poll_index, 0);
+            if (nready > 0) {
+                /* Poll set order: select events [0, listener_base), listeners after. */
+                if (select_poll_count > 0) {
+                    win32_poll_notify_selects(glb, platform->poll_fds, select_poll_count, nready);
+                }
+                if (listener_count > 0) {
+                    listeners = synclist_wrlock(&glb->listeners);
+                    for (size_t li = 0; li < listener_count; li++) {
+                        short re = platform->poll_fds[listener_base + li].revents;
+                        if (re & (POLLRDNORM | POLLHUP | POLLERR)) {
+                            listener_event_t ev
+                                = (listener_event_t) platform->poll_fds[listener_base + li].fd;
+                            process_listener_handler(glb, ev, listeners, NULL, NULL);
+                        }
+                    }
+                    synclist_unlock(&glb->listeners);
+                }
+                return;
+            }
+        }
+
+        if (iocp_work) {
+            return;
+        }
+        if (remaining == 0) {
+            return;
+        }
+
+        have_iocp = win32_iocp_ops_pending(platform);
+
+        /* Common NIF-only path: pure readiness wait (no pending IOCP ops). */
+        if (have_poll && !have_iocp) {
+            INT to = (remaining == INFINITE) ? -1 : (INT) remaining;
+            int nready = WSAPoll(platform->poll_fds, (ULONG) poll_index, to);
+            if (nready <= 0) {
+                return;
+            }
+            if (select_poll_count > 0) {
+                win32_poll_notify_selects(glb, platform->poll_fds, select_poll_count, nready);
+            }
+            if (listener_count > 0) {
+                listeners = synclist_wrlock(&glb->listeners);
+                for (size_t li = 0; li < listener_count; li++) {
+                    short re = platform->poll_fds[listener_base + li].revents;
+                    if (re & (POLLRDNORM | POLLHUP | POLLERR)) {
+                        listener_event_t ev
+                            = (listener_event_t) platform->poll_fds[listener_base + li].fd;
+                        process_listener_handler(glb, ev, listeners, NULL, NULL);
+                    }
+                }
+                synclist_unlock(&glb->listeners);
+            }
+            return;
+        }
+
+        /* IOCP-only (wake / future driver completions). */
+        if (have_iocp && !have_poll) {
+            if (!win32_iocp_drain_one(glb, platform, remaining)) {
+                return;
+            }
+            win32_iocp_drain_all_ready(glb, platform);
+            return;
+        }
+
+        /* Both: slice GQCS then re-sample poll (wake coexists with sockets). */
+        DWORD slice = (remaining == INFINITE) ? 10 : (remaining > 10 ? 10 : remaining);
+        if (win32_iocp_drain_one(glb, platform, slice)) {
+            win32_iocp_drain_all_ready(glb, platform);
+            return;
+        }
+        if (remaining != INFINITE) {
+            if (remaining <= slice) {
+                return;
+            }
+            remaining -= slice;
         }
     }
 }
 
-void sys_listener_destroy(struct ListHead *item)
-{
-    EventListener *listener = GET_LIST_ENTRY(item, EventListener, listeners_list_head);
-    free((void *) listener);
-}
+/* sys_listener_destroy is provided by listeners.h */
 
 void sys_register_listener(GlobalContext *global, EventListener *listener)
 {
@@ -230,10 +436,16 @@ void sys_unregister_listener(GlobalContext *global, EventListener *listener)
 
 void sys_register_select_event(GlobalContext *global, ErlNifEvent event, bool is_write)
 {
+    /* Readiness plane only: dirty the poll set. Do not arm IOCP or associate. */
     UNUSED(event);
     UNUSED(is_write);
     struct GenericWin32PlatformData *platform = global->platform_data;
     platform->select_events_poll_count = -1;
+#if !defined(AVM_NO_SMP) || defined(AVM_TASK_DRIVER_ENABLED)
+    sys_signal(global);
+#else
+    UNUSED(global);
+#endif
 }
 
 void sys_unregister_select_event(GlobalContext *global, ErlNifEvent event, bool is_write)
@@ -242,7 +454,30 @@ void sys_unregister_select_event(GlobalContext *global, ErlNifEvent event, bool 
     UNUSED(is_write);
     struct GenericWin32PlatformData *platform = global->platform_data;
     platform->select_events_poll_count = -1;
+#if !defined(AVM_NO_SMP) || defined(AVM_TASK_DRIVER_ENABLED)
+    sys_signal(global);
+#else
+    UNUSED(global);
+#endif
 }
+
+#if !defined(AVM_NO_SMP) || defined(AVM_TASK_DRIVER_ENABLED)
+void sys_signal(GlobalContext *glb)
+{
+    struct GenericWin32PlatformData *platform = glb->platform_data;
+    struct Win32IocpOp *op = calloc(1, sizeof(*op));
+    if (IS_NULL_PTR(op)) {
+        return;
+    }
+    op->kind = Win32IocpOpWake;
+    op->cancelled = false;
+    list_append(&platform->pending_ops, &op->list_head);
+    if (!PostQueuedCompletionStatus(platform->iocp, 0, 0, &op->overlapped)) {
+        list_remove(&op->list_head);
+        free(op);
+    }
+}
+#endif
 
 void sys_time(struct timespec *t)
 {
@@ -399,9 +634,9 @@ Module *sys_load_module_from_file(GlobalContext *global, const char *path)
 
 Context *sys_create_port(GlobalContext *glb, const char *driver_name, term opts)
 {
-    UNUSED(glb);
-    UNUSED(driver_name);
-    UNUSED(opts);
+    if (!strcmp(driver_name, "socket")) {
+        return socket_init(glb, opts);
+    }
     return NULL;
 }
 
