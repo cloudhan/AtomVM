@@ -1020,17 +1020,11 @@ static void do_recv(Context *ctx, term pid, term ref, term length, term timeout,
 
     GlobalContext *glb = ctx->global;
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
-    //
-    // The socket must be in active mode
-    //
     if (socket_data->active) {
         port_ensure_available(ctx, 12);
         port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, BADARG_ATOM));
         return;
     }
-    //
-    // Create an event listener with request-specific data, and append to the global list
-    //
     PassiveRecvListener *listener = malloc(sizeof(PassiveRecvListener));
     if (IS_NULL_PTR(listener)) {
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
@@ -1309,4 +1303,17 @@ Context *socket_init(GlobalContext *glb, term opts)
     ctx->platform_data = data;
 
     return ctx;
+}
+
+void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOOL ok, DWORD transferred)
+{
+    UNUSED(glb);
+    UNUSED(ok);
+    UNUSED(transferred);
+    /*
+     * L2b completion entry for driver-owned SOCKET ops. Passive production
+     * path still arms passive/active via EventListener+WSAPoll (L2a); when
+     * arming overlapped WSARecv/WSARecvFrom, complete replies here and free.
+     */
+    win32_iocp_op_free(op);
 }

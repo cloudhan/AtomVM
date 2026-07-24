@@ -76,9 +76,9 @@ static bool event_listener_is_event(EventListener *listener, listener_event_t ev
 #include "trace.h"
 
 /*
- * L1 event loop:
- * - IOCP hub: wait, wake (sys_signal), future driver completions.
- * - Readiness plane: WSAPoll for enif_select / otp_socket (non-overlapped).
+ * Event loop:
+ * - IOCP hub: wait, wake, driver WSARecv completions.
+ * - Readiness: WSAPoll for enif_select (NIF) and listen accept listeners.
  * NIF sockets are never CreateIoCompletionPort-associated.
  */
 
@@ -87,15 +87,84 @@ static bool win32_iocp_ops_pending(struct GenericWin32PlatformData *platform)
     return !list_is_empty(&platform->pending_ops);
 }
 
+static bool win32_iocp_socket_is_associated(struct GenericWin32PlatformData *platform, SOCKET s)
+{
+    for (size_t i = 0; i < platform->iocp_sockets_count; i++) {
+        if (platform->iocp_sockets[i] == s) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool win32_iocp_associate_socket(GlobalContext *glb, SOCKET s)
+{
+    struct GenericWin32PlatformData *platform = glb->platform_data;
+    if (win32_iocp_socket_is_associated(platform, s)) {
+        return true;
+    }
+    HANDLE port = CreateIoCompletionPort((HANDLE) s, platform->iocp, (ULONG_PTR) s, 0);
+    if (port == NULL) {
+        return false;
+    }
+    if (platform->iocp_sockets_count == platform->iocp_sockets_capacity) {
+        size_t new_cap = platform->iocp_sockets_capacity ? platform->iocp_sockets_capacity * 2 : 8;
+        SOCKET *grown = realloc(platform->iocp_sockets, new_cap * sizeof(SOCKET));
+        if (IS_NULL_PTR(grown)) {
+            return false;
+        }
+        platform->iocp_sockets = grown;
+        platform->iocp_sockets_capacity = new_cap;
+    }
+    platform->iocp_sockets[platform->iocp_sockets_count++] = s;
+    return true;
+}
+
+struct Win32IocpOp *win32_iocp_op_alloc(enum Win32IocpOpKind kind)
+{
+    struct Win32IocpOp *op = calloc(1, sizeof(*op));
+    if (IS_NULL_PTR(op)) {
+        return NULL;
+    }
+    op->kind = kind;
+    op->cancelled = false;
+    op->addr_len = (int) sizeof(op->addr);
+    return op;
+}
+
+void win32_iocp_op_free(struct Win32IocpOp *op)
+{
+    if (IS_NULL_PTR(op)) {
+        return;
+    }
+    free(op->buf);
+    free(op);
+}
+
+void win32_iocp_op_track(GlobalContext *glb, struct Win32IocpOp *op)
+{
+    struct GenericWin32PlatformData *platform = glb->platform_data;
+    list_append(&platform->pending_ops, &op->list_head);
+}
+
+void win32_iocp_cancel_socket_ops(GlobalContext *glb, SOCKET s)
+{
+    struct GenericWin32PlatformData *platform = glb->platform_data;
+    struct ListHead *item;
+    LIST_FOR_EACH (item, &platform->pending_ops) {
+        struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
+        if (op->kind != Win32IocpOpWake && op->socket == s && !op->cancelled) {
+            op->cancelled = true;
+        }
+    }
+}
+
 /**
  * @brief Dequeue one completion. Returns true if an op was consumed.
- * @details Wake ops free and count as "work" so the scheduler re-runs.
- * Listener ops (L2) will invoke handlers here.
  */
 static bool win32_iocp_drain_one(GlobalContext *glb, struct GenericWin32PlatformData *platform,
     DWORD timeout_ms)
 {
-    UNUSED(glb);
     DWORD transferred = 0;
     ULONG_PTR key = 0;
     OVERLAPPED *ov = NULL;
@@ -103,24 +172,28 @@ static bool win32_iocp_drain_one(GlobalContext *glb, struct GenericWin32Platform
     if (ov == NULL) {
         return false;
     }
-    UNUSED(ok);
     UNUSED(key);
-    UNUSED(transferred);
 
     struct Win32IocpOp *op = CONTAINER_OF(ov, struct Win32IocpOp, overlapped);
     list_remove(&op->list_head);
 
     switch (op->kind) {
         case Win32IocpOpWake:
-            /* Scheduler interrupt only; no socket work. */
+            win32_iocp_op_free(op);
             break;
-        case Win32IocpOpListener:
-            /* L2: dispatch EventListener handler from op payload. */
+        case Win32IocpOpDriverRecv:
+        case Win32IocpOpDriverRecvFrom:
+            if (op->cancelled || (!ok && GetLastError() == ERROR_OPERATION_ABORTED)) {
+                win32_iocp_op_free(op);
+            } else {
+                socket_driver_iocp_complete(glb, op, ok, transferred);
+                /* complete owns free/re-arm of op */
+            }
             break;
         default:
+            win32_iocp_op_free(op);
             break;
     }
-    free(op);
     return true;
 }
 
@@ -166,6 +239,9 @@ void sys_init_platform(GlobalContext *glb)
     platform->select_events_poll_count = -1;
     platform->poll_fds = NULL;
     platform->poll_fds_capacity = 0;
+    platform->iocp_sockets = NULL;
+    platform->iocp_sockets_count = 0;
+    platform->iocp_sockets_capacity = 0;
 
     /* Completion / wait hub. NIF sockets are not associated with this port. */
     platform->iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
@@ -228,11 +304,12 @@ void sys_free_platform(GlobalContext *glb)
     MUTABLE_LIST_FOR_EACH (item, tmp, &platform->pending_ops) {
         struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
         list_remove(&op->list_head);
-        free(op);
+        win32_iocp_op_free(op);
     }
     if (platform->iocp) {
         CloseHandle(platform->iocp);
     }
+    free(platform->iocp_sockets);
     free(platform->poll_fds);
     free(platform);
     glb->platform_data = NULL;
@@ -285,7 +362,7 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
     }
     synclist_unlock(&glb->select_events);
 
-    /* Legacy non-IOCP listener fds (L2 drivers use completion ops instead). */
+    /* Accept listeners only (fd >= 0). Driver recv uses IOCP completion plane. */
     size_t listener_base = poll_index;
     struct ListHead *listeners = synclist_rdlock(&glb->listeners);
     LIST_FOR_EACH (item, listeners) {
@@ -339,7 +416,6 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
         if (have_poll) {
             int nready = WSAPoll(platform->poll_fds, (ULONG) poll_index, 0);
             if (nready > 0) {
-                /* Poll set order: select events [0, listener_base), listeners after. */
                 if (select_poll_count > 0) {
                     win32_poll_notify_selects(glb, platform->poll_fds, select_poll_count, nready);
                 }
@@ -368,7 +444,6 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
 
         have_iocp = win32_iocp_ops_pending(platform);
 
-        /* Common NIF-only path: pure readiness wait (no pending IOCP ops). */
         if (have_poll && !have_iocp) {
             INT to = (remaining == INFINITE) ? -1 : (INT) remaining;
             int nready = WSAPoll(platform->poll_fds, (ULONG) poll_index, to);
@@ -393,7 +468,6 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
             return;
         }
 
-        /* IOCP-only (wake / future driver completions). */
         if (have_iocp && !have_poll) {
             if (!win32_iocp_drain_one(glb, platform, remaining)) {
                 return;
@@ -402,7 +476,7 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
             return;
         }
 
-        /* Both: slice GQCS then re-sample poll (wake coexists with sockets). */
+        /* Both planes: slice IOCP wait, then re-loop to sample poll. */
         DWORD slice = (remaining == INFINITE) ? 10 : (remaining > 10 ? 10 : remaining);
         if (win32_iocp_drain_one(glb, platform, slice)) {
             win32_iocp_drain_all_ready(glb, platform);
@@ -474,7 +548,7 @@ void sys_signal(GlobalContext *glb)
     list_append(&platform->pending_ops, &op->list_head);
     if (!PostQueuedCompletionStatus(platform->iocp, 0, 0, &op->overlapped)) {
         list_remove(&op->list_head);
-        free(op);
+        win32_iocp_op_free(op);
     }
 }
 #endif

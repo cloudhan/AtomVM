@@ -25,6 +25,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 
 #include "list.h"
@@ -47,21 +48,17 @@ extern "C" {
 #endif
 
 /*
- * Event model (L1):
+ * Event model:
  *
- * - IOCP is the wait / completion hub (GetQueuedCompletionStatus,
- *   PostQueuedCompletionStatus for wake / future drivers).
- * - enif_select / otp_socket NIF sockets stay on a readiness plane: WSAPoll.
- *   They are NOT associated with the IOCP and do not use zero-byte WSARecv.
- * - A given SOCKET lives in one plane only. Port drivers (L2) will use real
- *   overlapped I/O on the completion plane; NIF sockets never share that path.
+ * - IOCP hub: wait / wake / driver completions (GetQueuedCompletionStatus).
+ * - Readiness plane: enif_select / otp_socket via WSAPoll only.
+ *   NIF sockets are NEVER CreateIoCompletionPort-associated.
+ * - Completion plane (L2b): socket_driver posts real WSARecv/WSARecvFrom
+ *   with buffers; listen accept stays on EventListener + WSAPoll (AcceptEx later).
+ * - One SOCKET, one plane.
  */
 
-/*
- * Listeners (socket_driver): readiness via pollable SOCKET stored as int.
- * L1 polls fd >= 0 with WSAPoll. L2 may later drive pure completion listeners
- * (fd = -1) via Win32IocpOpListener.
- */
+/* Pollable listener fd for accept (listen sockets). Recv uses IOCP ops. */
 typedef int listener_event_t;
 
 struct EventListener
@@ -78,17 +75,39 @@ Context *socket_init(GlobalContext *global, term opts);
  */
 enum Win32IocpOpKind
 {
-    Win32IocpOpWake = 1, /* PostQueuedCompletionStatus from sys_signal */
-    Win32IocpOpListener = 2 /* future: socket_driver / port overlapped ops */
+    Win32IocpOpWake = 1,
+    Win32IocpOpDriverRecv = 2, /* TCP WSARecv completion */
+    Win32IocpOpDriverRecvFrom = 3, /* UDP WSARecvFrom completion */
 };
 
+/**
+ * @brief Driver / wake completion packet.
+ * @details buf is owned by the op until completion (or free on cancel drain).
+ * process_id is the port Context id that owns the SOCKET.
+ */
 struct Win32IocpOp
 {
     OVERLAPPED overlapped;
     enum Win32IocpOpKind kind;
     bool cancelled;
     struct ListHead list_head;
-    /* L2: EventListener *listener; result fields; SOCKET; etc. */
+
+    /* Driver payload (Recv / RecvFrom) */
+    int32_t process_id;
+    SOCKET socket;
+    char *buf;
+    DWORD buf_len;
+    DWORD flags;
+    bool active; /* re-arm after active completion */
+    bool binary;
+    size_t buffer_pref; /* active re-arm size / passive 0-length default */
+    /* Passive reply targeting (also used for active controlling_process via ctx) */
+    int32_t reply_pid; /* local process id; 0 if unused */
+    uint64_t ref_ticks;
+    size_t req_length; /* passive requested length (MSG_WAITALL when >0) */
+    /* RecvFrom peer */
+    struct sockaddr_storage addr;
+    int addr_len;
 };
 
 struct GenericWin32PlatformData
@@ -97,6 +116,11 @@ struct GenericWin32PlatformData
 
     HANDLE iocp;
     struct ListHead pending_ops;
+
+    /* Sockets associated with iocp (driver only). */
+    SOCKET *iocp_sockets;
+    size_t iocp_sockets_count;
+    size_t iocp_sockets_capacity;
 
     /* Readiness plane (enif_select): rebuild when dirty (-1). */
     int select_events_poll_count;
@@ -114,6 +138,29 @@ struct GenericWin32PlatformData
     bool random_is_initialized;
 #endif
 };
+
+/* --- Completion plane helpers for socket_driver --- */
+
+bool win32_iocp_associate_socket(GlobalContext *glb, SOCKET s);
+
+struct Win32IocpOp *win32_iocp_op_alloc(enum Win32IocpOpKind kind);
+void win32_iocp_op_free(struct Win32IocpOp *op);
+
+/**
+ * @brief Soft-cancel all non-wake ops for socket (no CancelIoEx).
+ */
+void win32_iocp_cancel_socket_ops(GlobalContext *glb, SOCKET s);
+
+/**
+ * @brief Append op to pending_ops (caller posts WSARecv first or after).
+ */
+void win32_iocp_op_track(GlobalContext *glb, struct Win32IocpOp *op);
+
+/**
+ * @brief Called from IOCP drain for driver recv completions (socket_driver.c).
+ */
+void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOOL ok,
+    DWORD transferred);
 
 #ifdef __cplusplus
 }
