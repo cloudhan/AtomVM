@@ -69,7 +69,8 @@ extern char **environ;
 
 term posix_errno_to_term(int err, GlobalContext *glb)
 {
-#if HAVE_OPEN && HAVE_CLOSE || defined(HAVE_CLOCK_SETTIME) || defined(HAVE_SETTIMEOFDAY)
+#if HAVE_OPEN && HAVE_CLOSE || defined(HAVE_CLOCK_SETTIME) || defined(HAVE_SETTIMEOFDAY) \
+    || defined(HAVE_SOCKET)
     // These are defined in SUSv1
     term result;
     switch (err) {
@@ -77,6 +78,9 @@ term posix_errno_to_term(int err, GlobalContext *glb)
             result = globalcontext_make_atom(glb, ATOM_STR("\x6", "eacces"));
             break;
         case EAGAIN:
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
             result = globalcontext_make_atom(glb, ATOM_STR("\x6", "eagain"));
             break;
         case EBADF:
@@ -85,9 +89,11 @@ term posix_errno_to_term(int err, GlobalContext *glb)
         case EBUSY:
             result = globalcontext_make_atom(glb, ATOM_STR("\x5", "ebusy"));
             break;
+#ifdef EDQUOT
         case EDQUOT:
             result = globalcontext_make_atom(glb, ATOM_STR("\x6", "edquot"));
             break;
+#endif
         case EEXIST:
             result = globalcontext_make_atom(glb, ATOM_STR("\x6", "eexist"));
             break;

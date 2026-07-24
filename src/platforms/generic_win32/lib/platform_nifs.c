@@ -34,6 +34,8 @@
 #include "memory.h"
 #include "otp_crypto.h"
 #endif
+#include "otp_net.h"
+#include "otp_socket.h"
 
 // #define ENABLE_TRACE
 #include "trace.h"
@@ -109,5 +111,17 @@ const struct Nif *platform_nifs_get_nif(const char *nifname)
         }
     }
 #endif
+    {
+        const struct Nif *nif = otp_net_nif_get_nif(nifname);
+        if (nif) {
+            return nif;
+        }
+    }
+    {
+        const struct Nif *nif = otp_socket_nif_get_nif(nifname);
+        if (nif) {
+            return nif;
+        }
+    }
     return NULL;
 }

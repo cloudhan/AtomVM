@@ -21,6 +21,11 @@
 #ifndef _WIN32_SYS_H_
 #define _WIN32_SYS_H_
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+
 #include "list.h"
 #include "sys.h"
 #include "term_typedef.h"
@@ -53,6 +58,11 @@ struct EventListener
 struct GenericWin32PlatformData
 {
     int64_t qpc_frequency; /* QueryPerformanceFrequency */
+
+    /* WSAPoll set for enif_select (otp_socket). -1 means dirty / rebuild. */
+    int select_events_poll_count;
+    WSAPOLLFD *poll_fds;
+    size_t poll_fds_capacity;
 
 #ifdef ATOMVM_HAS_MBEDTLS
 #ifndef AVM_NO_SMP

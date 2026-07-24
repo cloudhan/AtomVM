@@ -20,9 +20,7 @@
 
 cmake_minimum_required(VERSION 3.13)
 
-# MVP: force POSIX/network probes off so otp_socket and posix_nifs stay inactive.
-set(HAVE_SOCKET "" CACHE INTERNAL "Have symbol socket" FORCE)
-set(HAVE_SELECT "" CACHE INTERNAL "Have symbol select" FORCE)
+# File/posix NIFs remain off on Windows MVP. Sockets use Winsock (see lib/CMakeLists).
 set(HAVE_OPEN "" CACHE INTERNAL "Have symbol open" FORCE)
 set(HAVE_CLOSE "" CACHE INTERNAL "Have symbol close" FORCE)
 set(HAVE_OPENDIR "" CACHE INTERNAL "Have symbol opendir" FORCE)
@@ -75,6 +73,8 @@ if (NOT DEFINED AVM_SYSTEM_ARCHITECTURE_STRING OR "${AVM_SYSTEM_ARCHITECTURE_STR
 endif()
 
 add_subdirectory(../../libAtomVM libAtomVM)
+# sys/socket.h probes fail on MSVC; enable OTP_SOCKET_BSD via Winsock instead.
+target_compile_definitions(libAtomVM PUBLIC HAVE_SOCKET HAVE_SELECT)
 target_link_libraries(AtomVM PRIVATE libAtomVM)
 
 set(
@@ -82,5 +82,6 @@ set(
     ${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}
 )
 target_link_libraries(AtomVM PRIVATE libAtomVM${PLATFORM_LIB_SUFFIX})
+target_link_libraries(AtomVM PRIVATE ws2_32)
 
 install(TARGETS AtomVM DESTINATION bin)

@@ -30,6 +30,10 @@
 #include "globalcontext.h"
 #include "iff.h"
 #include "module.h"
+#include "otp_net.h"
+#include "otp_socket.h"
+#include "otp_socket_platform.h"
+#include "resources.h"
 #include "smp.h"
 #include "synclist.h"
 #include "utils.h"
@@ -72,6 +76,11 @@ void sys_init_platform(GlobalContext *glb)
         AVM_ABORT();
     }
     platform->qpc_frequency = freq.QuadPart;
+    platform->select_events_poll_count = -1;
+    platform->poll_fds = NULL;
+    platform->poll_fds_capacity = 0;
+
+    otp_socket_platform_init();
 
 #if ATOMVM_HAS_MBEDTLS
 #ifndef AVM_NO_SMP
@@ -89,6 +98,9 @@ void sys_init_platform(GlobalContext *glb)
 #endif
 
     glb->platform_data = platform;
+
+    otp_net_init(glb);
+    otp_socket_init(glb);
 }
 
 void sys_free_platform(GlobalContext *glb)
@@ -106,24 +118,92 @@ void sys_free_platform(GlobalContext *glb)
         mbedtls_entropy_free(&platform->entropy_ctx);
     }
 #endif
+    free(platform->poll_fds);
     free(platform);
     glb->platform_data = NULL;
 }
 
 void sys_poll_events(GlobalContext *glb, int timeout_ms)
 {
-    UNUSED(glb);
+    struct GenericWin32PlatformData *platform = glb->platform_data;
 
-    if (timeout_ms == SYS_POLL_EVENTS_DO_NOT_WAIT) {
+    if (timeout_ms == 0 && synclist_is_empty(&glb->select_events)
+        && synclist_is_empty(&glb->listeners)) {
         return;
     }
-    if (timeout_ms == SYS_POLL_EVENTS_WAIT_FOREVER) {
-        /* MVP is single-scheduler with no I/O; block for a long time. */
-        Sleep(INFINITE);
+
+    int select_events_poll_count = platform->select_events_poll_count;
+    struct ListHead *select_events = synclist_wrlock(&glb->select_events);
+    size_t either_count = 0;
+    if (select_events_poll_count < 0) {
+        select_event_count_and_destroy_closed(select_events, NULL, NULL, &either_count, glb);
+        platform->select_events_poll_count = (int) either_count;
+        select_events_poll_count = (int) either_count;
+    } else {
+        either_count = (size_t) select_events_poll_count;
+    }
+
+    if (either_count > platform->poll_fds_capacity) {
+        WSAPOLLFD *grown = realloc(platform->poll_fds, either_count * sizeof(WSAPOLLFD));
+        if (IS_NULL_PTR(grown) && either_count > 0) {
+            synclist_unlock(&glb->select_events);
+            AVM_ABORT();
+        }
+        platform->poll_fds = grown;
+        platform->poll_fds_capacity = either_count;
+    }
+
+    size_t fd_index = 0;
+    struct ListHead *item;
+    LIST_FOR_EACH (item, select_events) {
+        struct SelectEvent *select_event = GET_LIST_ENTRY(item, struct SelectEvent, head);
+        if (select_event->read || select_event->write) {
+            platform->poll_fds[fd_index].fd = (SOCKET) (uintptr_t) select_event->event;
+            platform->poll_fds[fd_index].events = 0;
+            if (select_event->read) {
+                platform->poll_fds[fd_index].events |= POLLRDNORM;
+            }
+            if (select_event->write) {
+                platform->poll_fds[fd_index].events |= POLLWRNORM;
+            }
+            platform->poll_fds[fd_index].revents = 0;
+            fd_index++;
+        }
+    }
+    synclist_unlock(&glb->select_events);
+
+    if (fd_index == 0) {
+        if (timeout_ms == SYS_POLL_EVENTS_DO_NOT_WAIT) {
+            return;
+        }
+        if (timeout_ms == SYS_POLL_EVENTS_WAIT_FOREVER) {
+            Sleep(INFINITE);
+            return;
+        }
+        if (timeout_ms > 0) {
+            Sleep((DWORD) timeout_ms);
+        }
         return;
     }
-    if (timeout_ms > 0) {
-        Sleep((DWORD) timeout_ms);
+
+    INT timeout = (timeout_ms < 0) ? -1 : (INT) timeout_ms;
+    int nready = WSAPoll(platform->poll_fds, (ULONG) fd_index, timeout);
+    if (nready <= 0) {
+        return;
+    }
+
+    for (size_t i = 0; i < fd_index && nready > 0; i++) {
+        short re = platform->poll_fds[i].revents;
+        if (re == 0) {
+            continue;
+        }
+        nready--;
+        bool is_read = (re & (POLLRDNORM | POLLHUP | POLLERR)) != 0;
+        bool is_write = (re & (POLLWRNORM | POLLERR)) != 0;
+        if (is_read || is_write) {
+            select_event_notify((ErlNifEvent) (intptr_t) platform->poll_fds[i].fd, is_read, is_write,
+                glb);
+        }
     }
 }
 
@@ -150,16 +230,18 @@ void sys_unregister_listener(GlobalContext *global, EventListener *listener)
 
 void sys_register_select_event(GlobalContext *global, ErlNifEvent event, bool is_write)
 {
-    UNUSED(global);
     UNUSED(event);
     UNUSED(is_write);
+    struct GenericWin32PlatformData *platform = global->platform_data;
+    platform->select_events_poll_count = -1;
 }
 
 void sys_unregister_select_event(GlobalContext *global, ErlNifEvent event, bool is_write)
 {
-    UNUSED(global);
     UNUSED(event);
     UNUSED(is_write);
+    struct GenericWin32PlatformData *platform = global->platform_data;
+    platform->select_events_poll_count = -1;
 }
 
 void sys_time(struct timespec *t)

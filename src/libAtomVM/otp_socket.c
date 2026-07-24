@@ -40,15 +40,18 @@
 #include <term.h>
 #include <utils.h>
 
-// We use errno to report errors with both BSD Sockets and LWIP
+// We use errno / platform-mapped socket errors for BSD and LWIP paths.
 #include <errno.h>
 
 #if OTP_SOCKET_BSD
-#include <fcntl.h>
+/* OS socket headers + thin close/nonblock/errno helpers live in the platform
+ * header (POSIX on Unix, Winsock2 on generic_win32). Avoid hard-coded _WIN32
+ * call sites here; use otp_socket_os_*. */
+#include <otp_socket_platform.h>
+#if !defined(_WIN32)
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <unistd.h>
-
+#endif
 #if HAVE_SIGNAL
 #include <signal.h>
 #endif
@@ -262,7 +265,7 @@ static void socket_dtor(ErlNifEnv *caller_env, void *obj)
     TRACE("socket_dtor called on resource=%p\n", (void *) rsrc_obj);
 #if OTP_SOCKET_BSD
     if (rsrc_obj->fd != CLOSED_FD) {
-        close(rsrc_obj->fd);
+        otp_socket_os_close(rsrc_obj->fd);
         rsrc_obj->fd = CLOSED_FD;
     }
 #elif OTP_SOCKET_LWIP
@@ -426,6 +429,9 @@ static void select_event_send_notification_from_handler(struct SocketResource *r
 // register the socket_fd resource type
 void otp_socket_init(GlobalContext *global)
 {
+#if OTP_SOCKET_BSD
+    otp_socket_platform_init();
+#endif
     ErlNifEnv env;
     erl_nif_env_partial_init_from_globalcontext(&env, global);
     socket_resource_type = enif_init_resource_type(&env, "socket_fd", &SocketResourceTypeInit, ERL_NIF_RT_CREATE, NULL);
@@ -523,11 +529,11 @@ static inline term make_error_tuple(term reason, Context *ctx)
 
 #if OTP_SOCKET_BSD
 /**
- * @brief Like make_error_tuple but using errno converted to an atom or an int
+ * @brief Like make_error_tuple but using last socket errno (POSIX or mapped WSA).
  */
 static term make_errno_tuple(Context *ctx)
 {
-    return make_error_tuple(posix_errno_to_term(errno, ctx->global), ctx);
+    return make_error_tuple(posix_errno_to_term(otp_socket_os_errno(), ctx->global), ctx);
 }
 #elif OTP_SOCKET_LWIP
 static term make_lwip_err_tuple(err_t err, Context *ctx)
@@ -591,7 +597,7 @@ static term nif_socket_open(Context *ctx, int argc, term argv[])
 
         if (type != SOCK_STREAM) {
             // TCP sockets are made non-blocking after connect, for now.
-            if (UNLIKELY(fcntl(rsrc_obj->fd, F_SETFL, O_NONBLOCK) != 0)) {
+            if (UNLIKELY(otp_socket_os_set_nonblock(rsrc_obj->fd) != 0)) {
                 AVM_LOGE(TAG, "Unable to configure fd=%d to be non blocking.", rsrc_obj->fd);
                 return make_errno_tuple(ctx);
             }
@@ -780,7 +786,7 @@ static term nif_socket_close(Context *ctx, int argc, term argv[])
         }
 
         // Eventually close the socket
-        int res = close(rsrc_obj->fd);
+        int res = otp_socket_os_close(rsrc_obj->fd);
         if (UNLIKELY(res != 0)) {
             AVM_LOGW(TAG, "Failed to close socket %i", res);
         }
@@ -1308,7 +1314,11 @@ static term nif_socket_setopt(Context *ctx, int argc, term argv[])
             if (globalcontext_is_term_equal_to_atom_string(global, opt, reuseaddr_atom)) {
                 int option_value = (value == TRUE_ATOM);
 #if OTP_SOCKET_BSD
-                int res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_REUSEADDR, &option_value, sizeof(int));
+                int res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_REUSEADDR,
+                    (const void *) &option_value, sizeof(int));
+                if (UNLIKELY(res != 0)) {
+                    otp_socket_os_capture_error();
+                }
                 SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
                 if (UNLIKELY(res != 0)) {
                     return make_errno_tuple(ctx);
@@ -1343,13 +1353,25 @@ static term nif_socket_setopt(Context *ctx, int argc, term argv[])
                 struct linger sl;
                 sl.l_onoff = (onoff == TRUE_ATOM);
                 sl.l_linger = term_to_int(linger);
-                int res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_LINGER, &sl, sizeof(sl));
-                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+                int res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_LINGER, (const void *) &sl,
+                    sizeof(sl));
                 if (UNLIKELY(res != 0)) {
+                    otp_socket_os_capture_error();
+                    /* Winsock rejects SO_LINGER on UDP (WSAENOPROTOOPT); treat as no-op. */
+                    int err = otp_socket_os_errno();
+                    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+                    /* Windows rejects linger on UDP; Unix often accepts it. */
+                    if (err == EOPNOTSUPP
+#ifdef ENOPROTOOPT
+                        || err == ENOPROTOOPT
+#endif
+                    ) {
+                        return OK_ATOM;
+                    }
                     return make_errno_tuple(ctx);
-                } else {
-                    return OK_ATOM;
                 }
+                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+                return OK_ATOM;
 #elif OTP_SOCKET_LWIP
                 rsrc_obj->linger_on = (onoff == TRUE_ATOM);
                 rsrc_obj->linger_sec = term_to_int(linger);
@@ -1869,7 +1891,7 @@ static term nif_socket_accept(Context *ctx, int argc, term argv[])
 #if OTP_SOCKET_BSD
     struct sockaddr_in clientaddr;
     socklen_t clientlen = sizeof(clientaddr);
-    if (UNLIKELY(fcntl(rsrc_obj->fd, F_SETFL, O_NONBLOCK) != 0)) {
+    if (UNLIKELY(otp_socket_os_set_nonblock(rsrc_obj->fd) != 0)) {
         AVM_LOGE(TAG, "Unable to configure fd=%d to be non blocking.", rsrc_obj->fd);
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
         return make_errno_tuple(ctx);
@@ -1877,16 +1899,16 @@ static term nif_socket_accept(Context *ctx, int argc, term argv[])
     int fd = accept(rsrc_obj->fd, (struct sockaddr *) &clientaddr, &clientlen);
     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
     if (UNLIKELY(fd == -1 || fd == CLOSED_FD)) {
-        int err = errno;
+        int err = otp_socket_os_errno();
         if (err != EAGAIN) {
             AVM_LOGI(TAG, "Unable to accept on socket %i.  errno=%i", rsrc_obj->fd, (int) err);
         }
         term reason = (err == ECONNABORTED) ? CLOSED_ATOM : posix_errno_to_term(err, global);
         return make_error_tuple(reason, ctx);
     } else {
-        if (UNLIKELY(fcntl(fd, F_SETFL, O_NONBLOCK) != 0)) {
+        if (UNLIKELY(otp_socket_os_set_nonblock(fd) != 0)) {
             AVM_LOGE(TAG, "Unable to configure fd=%d to be non blocking.", fd);
-            close(fd);
+            otp_socket_os_close(fd);
             return make_errno_tuple(ctx);
         }
         struct SocketResource *conn_rsrc_obj = enif_alloc_resource(socket_resource_type, sizeof(struct SocketResource));
@@ -2023,7 +2045,7 @@ static ssize_t do_socket_recv(struct SocketResource *rsrc_obj, uint8_t *buf, siz
         return SocketClosed;
     }
     if (res < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if (otp_socket_os_errno() == EAGAIN || errno == EWOULDBLOCK) {
             return SocketWouldBlock;
         }
         return SocketOtherError;
@@ -2131,13 +2153,13 @@ static term nif_socket_recv_with_peek(Context *ctx, term resource_term, struct S
     ssize_t res = recvfrom(rsrc_obj->fd, NULL, rsrc_obj->buf_size, MSG_PEEK | flags, NULL, NULL);
     TRACE("%li bytes available.\n", (long int) res);
     if (res < 0) {
-        if (errno == EAGAIN) {
+        if (otp_socket_os_errno() == EAGAIN) {
             return make_error_tuple(TIMEOUT_ATOM, ctx);
-        } else if (errno == ECONNRESET) {
+        } else if (otp_socket_os_errno() == ECONNRESET) {
             TRACE("Peer closed connection.\n");
             return make_error_tuple(CLOSED_ATOM, ctx);
         }
-        AVM_LOGI(TAG, "Unable to receive data on fd %i.  errno=%i", rsrc_obj->fd, errno);
+        AVM_LOGI(TAG, "Unable to receive data on fd %i.  errno=%i", rsrc_obj->fd, otp_socket_os_errno());
         return make_errno_tuple(ctx);
     } else if (res == 0) {
         TRACE("Peer closed socket %i.\n", rsrc_obj->fd);
@@ -2168,7 +2190,7 @@ static term nif_socket_recv_with_peek(Context *ctx, term resource_term, struct S
         res = socket_recv(rsrc_obj, buffer, buffer_size, flags, is_recvfrom ? &map : NULL, &ctx->heap);
 
         if (UNLIKELY(res < 0)) {
-            AVM_LOGI(TAG, "Unable to receive data on fd %i.  errno=%i", rsrc_obj->fd, errno);
+            AVM_LOGI(TAG, "Unable to receive data on fd %i.  errno=%i", rsrc_obj->fd, otp_socket_os_errno());
             return make_errno_tuple(ctx);
         }
 
@@ -2215,7 +2237,7 @@ static term nif_socket_recv_without_peek(Context *ctx, term resource_term, struc
         ssize_t res = socket_recv(rsrc_obj, buffer, buffer_size, 0, is_recvfrom ? &roots[1] : NULL, &ctx->heap);
 
         if (res < 0) {
-            int err = errno;
+            int err = otp_socket_os_errno();
             free(buffer);
             if (err == ECONNRESET) {
                 TRACE("Peer closed connection.\n");
@@ -2223,7 +2245,7 @@ static term nif_socket_recv_without_peek(Context *ctx, term resource_term, struc
             } else if (err == EAGAIN) {
                 return make_error_tuple(TIMEOUT_ATOM, ctx);
             } else {
-                TRACE("Unable to read data on socket %i.  errno=%i\n", rsrc_obj->fd, errno);
+                TRACE("Unable to read data on socket %i.  errno=%i\n", rsrc_obj->fd, otp_socket_os_errno());
             }
 
             return make_errno_tuple(ctx);
@@ -2440,10 +2462,10 @@ static ssize_t do_socket_send(struct SocketResource *rsrc_obj, const uint8_t *bu
         sent_data = send(rsrc_obj->fd, buf, len, 0);
     }
     if (sent_data < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if (otp_socket_os_errno() == EAGAIN || errno == EWOULDBLOCK) {
             return SocketWouldBlock;
         }
-        if (errno == EBADF || errno == ECONNRESET) {
+        if (otp_socket_os_errno() == EBADF || errno == ECONNRESET) {
             return SocketClosed;
         }
         return SocketOtherError;
@@ -2754,7 +2776,7 @@ static term nif_socket_connect(Context *ctx, int argc, term argv[])
     socklen_t addr_len = sizeof(struct sockaddr_in);
     int res = connect(rsrc_obj->fd, (const struct sockaddr *) &address, addr_len);
     if (res == -1) {
-        if (errno == EINPROGRESS) {
+        if (otp_socket_os_errno() == EINPROGRESS) {
 
             // TODO make connect non-blocking
             SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
@@ -2762,11 +2784,11 @@ static term nif_socket_connect(Context *ctx, int argc, term argv[])
 
         } else {
             SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-            AVM_LOGE(TAG, "Unable to connect: res=%i errno=%i", res, errno);
+            AVM_LOGE(TAG, "Unable to connect: res=%i errno=%i", res, otp_socket_os_errno());
             return make_error_tuple(CLOSED_ATOM, ctx);
         }
     } else if (res == 0) {
-        if (UNLIKELY(fcntl(rsrc_obj->fd, F_SETFL, O_NONBLOCK) != 0)) {
+        if (UNLIKELY(otp_socket_os_set_nonblock(rsrc_obj->fd) != 0)) {
             AVM_LOGE(TAG, "Unable to configure fd=%d to be non blocking.", rsrc_obj->fd);
             SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
             return make_errno_tuple(ctx);
@@ -2864,7 +2886,7 @@ static term nif_socket_shutdown(Context *ctx, int argc, term argv[])
 #if OTP_SOCKET_BSD
     int res = shutdown(rsrc_obj->fd, how);
     if (res < 0) {
-        AVM_LOGE(TAG, "Unable to shut down socket: res=%i errno=%i", res, errno);
+        AVM_LOGE(TAG, "Unable to shut down socket: res=%i errno=%i", res, otp_socket_os_errno());
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
         return make_errno_tuple(ctx);
     }

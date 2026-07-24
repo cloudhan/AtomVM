@@ -30,10 +30,14 @@
 #include <term.h>
 
 #include <errno.h>
+#if defined(_WIN32)
+#include <otp_socket_platform.h>
+#else
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 // #define ENABLE_TRACE
 #include <trace.h>

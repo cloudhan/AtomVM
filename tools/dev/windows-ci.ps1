@@ -240,13 +240,12 @@ if (-not $SkipTests) {
         if (Test-Path $testErlang) {
             Write-Host "==> test-erlang (AtomVM interpreter suite)" -ForegroundColor Cyan
             # Intentional Windows MVP gaps only:
-            #   prime_smp          — SMP disabled on Windows host
-            #   datetime           — IANA TZ names (Europe/Paris) need a TZ DB; CRT localtime does not
-            #   test_binary_to_term — test_encode_resource uses socket:open (no sockets yet)
+            #   prime_smp — SMP disabled on Windows host
+            #   datetime  — IANA TZ names (Europe/Paris) need a TZ DB; CRT localtime does not
+            # (Sockets: Winsock2 MVP — test_binary_to_term / socket NIFs enabled)
             $skip = @(
                 "prime_smp",
-                "datetime",
-                "test_binary_to_term"
+                "datetime"
             ) -join ","
             & $testErlang -s $skip
             $teExit = $LASTEXITCODE
@@ -291,7 +290,7 @@ if (-not $SkipTests) {
                     throw "$($suite.Name) native crash (exit $suiteExit) — not allowed"
                 }
                 if ($suite.Soft) {
-                    Write-Warning "$($suite.Name) failed with exit code $suiteExit (soft: sockets/posix/ssl not on Windows MVP)"
+                    Write-Warning "$($suite.Name) failed with exit code $suiteExit (soft: posix file/ssl/gen_tcp port driver gaps)"
                 } else {
                     throw "$($suite.Name) failed with exit code $suiteExit"
                 }

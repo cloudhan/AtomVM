@@ -24,16 +24,23 @@ project(libAtomVMPlatformGenericWin32)
 set(HEADER_FILES
     win32_sys.h
     mapped_file.h
+    otp_socket_platform.h
     platform_defaultatoms.def
     platform_defaultatoms.h
     ../../../libAtomVM/sys.h
+    ../../../libAtomVM/otp_net.h
+    ../../../libAtomVM/otp_socket.h
 )
 
 set(SOURCE_FILES
     mapped_file.c
+    otp_socket_platform.c
     platform_nifs.c
     sys.c
     win32_compat.c
+    ../../../libAtomVM/inet.c
+    ../../../libAtomVM/otp_net.c
+    ../../../libAtomVM/otp_socket.c
 )
 
 set(
@@ -50,7 +57,9 @@ if(MSVC)
     target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_TZ_USE_SETENV_FALLBACK=1)
 endif()
 
-target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC libAtomVM)
+# OTP_SOCKET_BSD requires these even though check_symbol_exists fails on MSVC.
+target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC HAVE_SOCKET HAVE_SELECT)
+target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC libAtomVM ws2_32)
 target_include_directories(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 # MbedTLS: prefer system/vcpkg package; otherwise fetch (default on Windows).
