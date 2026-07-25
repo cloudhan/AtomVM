@@ -290,7 +290,7 @@ if (-not $SkipTests) {
                     throw "$($suite.Name) native crash (exit $suiteExit) — not allowed"
                 }
                 if ($suite.Soft) {
-                    Write-Warning "$($suite.Name) failed with exit code $suiteExit (soft: posix file/ssl/gen_tcp port driver gaps)"
+                    Write-Warning "$($suite.Name) failed with exit code $suiteExit (soft: subprocess/DNS-hijack/timer flake; not a native crash)"
                 } else {
                     throw "$($suite.Name) failed with exit code $suiteExit"
                 }

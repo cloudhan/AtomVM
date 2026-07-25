@@ -80,8 +80,8 @@ static bool event_listener_is_event(EventListener *listener, listener_event_t ev
 
 /*
  * Event loop:
- * - IOCP hub: wait, wake, driver WSARecv completions.
- * - Readiness: WSAPoll for enif_select (NIF) and listen accept listeners.
+ * - IOCP hub: wait, wake, driver WSARecv/WSARecvFrom/AcceptEx completions.
+ * - Readiness: WSAPoll for enif_select (NIF) only.
  * NIF sockets are never CreateIoCompletionPort-associated.
  */
 

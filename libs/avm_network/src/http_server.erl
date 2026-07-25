@@ -23,6 +23,8 @@
 -export([start_server/2, reply/3, reply/4, parse_query_string/1]).
 
 start_server(Port, Router) ->
+    %% binary: socket NIF backends deliver binaries; parse_http accepts both.
+    %% active+reuseaddr: match typical OTP http listen defaults.
     case gen_tcp:listen(Port, [binary, {active, true}, {reuseaddr, true}]) of
         {ok, ListenSocket} ->
             spawn(fun() -> accept(ListenSocket, Router) end);

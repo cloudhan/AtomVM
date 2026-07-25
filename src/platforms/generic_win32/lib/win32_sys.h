@@ -105,7 +105,8 @@ struct Win32IocpOp
     /* Passive reply targeting (also used for active controlling_process via ctx) */
     int32_t reply_pid; /* local process id; 0 if unused */
     uint64_t ref_ticks;
-    size_t req_length; /* passive requested length (MSG_WAITALL when >0) */
+    size_t req_length; /* passive TCP: accumulate until this many bytes (0 = any) */
+    DWORD bytes_got; /* passive TCP partial fill of buf[0..req_length) */
     /* RecvFrom peer */
     struct sockaddr_storage addr;
     int addr_len;

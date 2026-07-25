@@ -63,24 +63,6 @@ static int win32_sock_open(int domain, int type, int protocol)
 
 #define BUFSIZE 128
 
-typedef struct ActiveRecvListener
-{
-    EventListener base;
-    int32_t process_id;
-    size_t buf_size;
-} ActiveRecvListener;
-
-typedef struct PassiveRecvListener
-{
-    EventListener base;
-    int32_t process_id;
-    term pid;
-    size_t length;
-    size_t buffer;
-    term controlling_process;
-    uint64_t ref_ticks;
-} PassiveRecvListener;
-
 typedef struct SocketDriverData
 {
     int sockfd;
@@ -90,9 +72,7 @@ typedef struct SocketDriverData
     bool binary;
     bool active;
     size_t buffer;
-    ActiveRecvListener *active_listener; /* legacy poll path (unused when IOCP active) */
-    PassiveRecvListener *passive_listener; /* accept only for TCP */
-    /* IOCP ops — never combine with EventListener on the same SOCKET. */
+    /* IOCP ops only — never combine with EventListener on the same SOCKET. */
     struct Win32IocpOp *passive_op;
     struct Win32IocpOp *active_op; /* TCP/UDP active continuous recv */
 } SocketDriverData;
@@ -122,10 +102,6 @@ static const char *native_tcp_module_atom = ATOM_STR("\xC", "gen_tcp_inet");
 static const char *gen_udp_moniker_atom = ATOM_STR("\xC", "$avm_gen_udp");
 static const char *native_udp_module_atom = ATOM_STR("\xC", "gen_udp_inet");
 
-static EventListener *active_recv_callback(GlobalContext *glb, EventListener *listener);
-static EventListener *passive_recv_callback(GlobalContext *glb, EventListener *listener);
-static EventListener *active_recvfrom_callback(GlobalContext *glb, EventListener *listener);
-static EventListener *passive_recvfrom_callback(GlobalContext *glb, EventListener *listener);
 static bool arm_active_recv(Context *ctx, bool is_recvfrom);
 static inline bool arm_active_tcp_recv(Context *ctx)
 {
@@ -206,8 +182,6 @@ void *socket_driver_create_data(void)
     data->binary = false;
     data->active = true;
     data->buffer = 512;
-    data->active_listener = NULL;
-    data->passive_listener = NULL;
     data->passive_op = NULL;
     data->active_op = NULL;
     return (void *) data;
@@ -729,9 +703,8 @@ static bool arm_active_recv(Context *ctx, bool is_recvfrom)
     if (socket_data->active_op != NULL) {
         return true;
     }
-    /* Must not also be on the poll plane. */
-    if (socket_data->active_listener != NULL || socket_data->passive_listener != NULL
-        || socket_data->passive_op != NULL) {
+    /* Must not share SOCKET with another pending driver op. */
+    if (socket_data->passive_op != NULL) {
         return false;
     }
 
@@ -789,336 +762,10 @@ static bool arm_active_recv(Context *ctx, bool is_recvfrom)
     return true;
 }
 
-static EventListener *active_recv_callback(GlobalContext *glb, EventListener *base_listener)
-{
-    ActiveRecvListener *listener = GET_LIST_ENTRY(base_listener, ActiveRecvListener, base);
-    //
-    // allocate the receive buffer
-    //
-    char *buf = malloc(listener->buf_size);
-    if (IS_NULL_PTR(buf)) {
-        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-        AVM_ABORT();
-    }
-    //
-    // receive the data
-    //
-    EventListener *result = base_listener;
-    SOCKET s = (SOCKET) (uintptr_t) listener->base.fd;
-    int len = recv(s, buf, (int) listener->buf_size, 0);
-    if (len == SOCKET_ERROR) {
-        int wsa = WSAGetLastError();
-        if (wsa == WSAEWOULDBLOCK || wsa == WSAEINTR) {
-            free(buf);
-            return base_listener;
-        }
-        win32_sock_error();
-        len = -1;
-    }
-    Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
-    if (UNLIKELY(ctx == NULL)) {
-        free(listener);
-        free(buf);
-        return NULL;
-    }
-    SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
-    if (len <= 0) {
-        // {tcp_closed, {Moniker :: atom(), Socket :: pid(), Module :: module()}}
-        BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(2) + TUPLE_SIZE(3), heap);
-        term pid = socket_data->controlling_process;
-        term socket_pid = term_port_from_local_process_id(ctx->process_id);
-        term socket_wrapper = create_tcp_socket_wrapper(socket_pid, &heap, glb);
-        term msgs[2] = { TCP_CLOSED_ATOM, socket_wrapper };
-        term msg = port_heap_create_tuple_n(&heap, 2, msgs);
-        port_send_message_nolock(glb, pid, msg);
-        mailbox_send(ctx, globalcontext_make_atom(glb, close_internal));
-        // See socket_consume_mailbox close path below
-        if (socket_data->active_listener) {
-            socket_data->active_listener = NULL;
-            free(listener);
-        }
-        result = NULL;
-        END_WITH_STACK_HEAP(heap, glb);
-    } else {
-        TRACE("socket_driver|active_recv_callback: received data of len %li from fd %i\n", len, socket_data->sockfd);
-        int ensure_packet_avail;
-        if (socket_data->binary) {
-            ensure_packet_avail = term_binary_heap_size(len);
-        } else {
-            ensure_packet_avail = len * 2;
-        }
-        // {tcp, {Moniker :: atom(), pid(), Module :: module()}, binary}
-        Heap heap;
-        size_t requested_size = TUPLE_SIZE(3) + TUPLE_SIZE(3) + ensure_packet_avail;
-        if (UNLIKELY(memory_init_heap(&heap, requested_size) != MEMORY_GC_OK)) {
-            fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-            AVM_ABORT();
-        }
-        term pid = socket_data->controlling_process;
-        term packet = socket_create_packet_term(buf, len, socket_data->binary, &heap, glb);
-        term socket_pid = term_port_from_local_process_id(ctx->process_id);
-        term socket_wrapper = create_tcp_socket_wrapper(socket_pid, &heap, glb);
-        term msgs[3] = { TCP_ATOM, socket_wrapper, packet };
-        term msg = port_heap_create_tuple_n(&heap, 3, msgs);
-        port_send_message_nolock(glb, pid, msg);
-        memory_destroy_heap(&heap, glb);
-    }
-    globalcontext_get_process_unlock(glb, ctx);
-    free(buf);
-    return result;
-}
-
-/* L2a poll path retained for reference; production passive TCP uses IOCP. */
-static EventListener *passive_recv_callback(GlobalContext *glb, EventListener *base_listener)
-{
-    PassiveRecvListener *listener = GET_LIST_ENTRY(base_listener, PassiveRecvListener, base);
-
-    //
-    // allocate the receive buffer
-    //
-    size_t buf_size = listener->length;
-    int flags = MSG_WAITALL;
-    if (buf_size == 0) {
-        buf_size = listener->buffer;
-        flags = 0;
-    }
-    char *buf = malloc(buf_size);
-    if (IS_NULL_PTR(buf)) {
-        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-        AVM_ABORT();
-    }
-    //
-    // receive the data
-    //
-    ssize_t len = recvfrom((SOCKET) (uintptr_t) listener->base.fd, buf, buf_size, flags, NULL, NULL);
-    Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
-    if (UNLIKELY(ctx == NULL)) {
-        free(listener);
-        free(buf);
-        return NULL;
-    }
-    SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
-    if (len == 0 || (len < 0 && errno == ECONNRESET)) {
-        // {Ref, {error, closed}}
-        BEGIN_WITH_STACK_HEAP(12, heap);
-        term pid = listener->pid;
-        term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
-        term reply = port_heap_create_reply(&heap, ref, port_heap_create_error_tuple(&heap, globalcontext_make_atom(glb, closed_a)));
-        port_send_message_nolock(glb, pid, reply);
-        mailbox_send(ctx, globalcontext_make_atom(glb, close_internal));
-        END_WITH_STACK_HEAP(heap, glb);
-    } else if (len < 0) {
-        // {Ref, {error, {SysCall, Errno}}}
-        BEGIN_WITH_STACK_HEAP(12, heap);
-        term pid = listener->pid;
-        term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
-        term reply = port_heap_create_reply(&heap, ref, port_heap_create_sys_error_tuple(&heap, RECV_ATOM, errno));
-        port_send_message_nolock(glb, pid, reply);
-        mailbox_send(ctx, globalcontext_make_atom(glb, close_internal));
-        END_WITH_STACK_HEAP(heap, glb);
-    } else {
-        TRACE("socket_driver|passive_recv_callback: passive received data of len: %li\n", len);
-        int ensure_packet_avail;
-        if (socket_data->binary) {
-            ensure_packet_avail = term_binary_heap_size(len);
-        } else {
-            ensure_packet_avail = len * 2;
-        }
-        // {Ref, {ok, Packet::binary()}}
-        Heap heap;
-        if (UNLIKELY(memory_init_heap(&heap, 20 + ensure_packet_avail) != MEMORY_GC_OK)) {
-            fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-            AVM_ABORT();
-        }
-        term pid = listener->pid;
-        term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
-        term packet = socket_create_packet_term(buf, len, socket_data->binary, &heap, glb);
-        term payload = port_heap_create_ok_tuple(&heap, packet);
-        term reply = port_heap_create_reply(&heap, ref, payload);
-        port_send_message_nolock(glb, pid, reply);
-        memory_destroy_heap(&heap, glb);
-    }
-    globalcontext_get_process_unlock(glb, ctx);
-    // See socket_consume_mailbox close path below
-    if (socket_data->passive_listener) {
-        socket_data->passive_listener = NULL;
-        free(listener);
-    }
-    free(buf);
-    // remove the EventListener from the global list
-    return NULL;
-}
-
-static EventListener *active_recvfrom_callback(GlobalContext *glb, EventListener *base_listener)
-{
-    ActiveRecvListener *listener = GET_LIST_ENTRY(base_listener, ActiveRecvListener, base);
-    //
-    // allocate the receive buffer
-    //
-    char *buf = malloc(listener->buf_size);
-    if (IS_NULL_PTR(buf)) {
-        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-        AVM_ABORT();
-    }
-    //
-    // receive the data
-    //
-    struct sockaddr_in clientaddr;
-    socklen_t clientlen = sizeof(clientaddr);
-    ssize_t len = recvfrom((SOCKET) (uintptr_t) listener->base.fd, buf, listener->buf_size, 0, (struct sockaddr *) &clientaddr, &clientlen);
-    Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
-    if (UNLIKELY(ctx == NULL)) {
-        free(listener);
-        free(buf);
-        return NULL;
-    }
-    SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
-    if (len == -1) {
-        // {udp, {Moniker :: atom(), Socket :: pid(), Module :: module()}, {error, {SysCall, Errno}}}
-        BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(3) + TUPLE_SIZE(3) + TUPLE_SIZE(2) + TUPLE_SIZE(2), heap);
-        term pid = socket_data->controlling_process;
-        term socket_pid = term_port_from_local_process_id(ctx->process_id);
-        // printf("Sending tcp_closed wrapper to %i\n", ctx->process_id);
-        term socket_wrapper = create_udp_socket_wrapper(socket_pid, &heap, glb);
-        term msgs[3] = { UDP_ATOM, socket_wrapper, port_heap_create_sys_error_tuple(&heap, RECVFROM_ATOM, errno) };
-        term msg = port_heap_create_tuple_n(&heap, 3, msgs);
-        port_send_message_nolock(glb, pid, msg);
-        END_WITH_STACK_HEAP(heap, glb);
-        // Not closing the listener here as there is no connection to close.
-    } else {
-        int ensure_packet_avail;
-        if (socket_data->binary) {
-            ensure_packet_avail = term_binary_heap_size(len);
-        } else {
-            ensure_packet_avail = len * 2;
-        }
-        // {udp, {Moniker :: atom(), pid(), Module :: module()}, Address :: {int,int,int,int}, Port :: integer(), binary()}
-        Heap heap;
-        size_t requested_size = TUPLE_SIZE(5) + TUPLE_SIZE(3) + TUPLE_SIZE(4) + ensure_packet_avail;
-        if (UNLIKELY(memory_init_heap(&heap, requested_size) != MEMORY_GC_OK)) {
-            fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-            AVM_ABORT();
-        }
-        term pid = socket_data->controlling_process;
-        term addr = socket_heap_tuple_from_addr(&heap, htonl(clientaddr.sin_addr.s_addr));
-        term port = term_from_int28(htons(clientaddr.sin_port));
-        term packet = socket_create_packet_term(buf, len, socket_data->binary, &heap, glb);
-        term socket_pid = term_port_from_local_process_id(ctx->process_id);
-        term socket_wrapper = create_udp_socket_wrapper(socket_pid, &heap, glb);
-        term msgs[5] = { UDP_ATOM, socket_wrapper, addr, port, packet };
-        term msg = port_heap_create_tuple_n(&heap, 5, msgs);
-        port_send_message_nolock(glb, pid, msg);
-        memory_destroy_heap(&heap, glb);
-    }
-    globalcontext_get_process_unlock(glb, ctx);
-    free(buf);
-    return base_listener;
-}
-
-static EventListener *passive_recvfrom_callback(GlobalContext *glb, EventListener *base_listener)
-{
-    PassiveRecvListener *listener = GET_LIST_ENTRY(base_listener, PassiveRecvListener, base);
-
-    //
-    // allocate the receive buffer
-    //
-    size_t buf_size = listener->length;
-    int flags = MSG_WAITALL;
-    if (buf_size == 0) {
-        buf_size = listener->buffer;
-        flags = 0;
-    }
-    char *buf = malloc(buf_size);
-    if (IS_NULL_PTR(buf)) {
-        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-        AVM_ABORT();
-    }
-    //
-    // receive the data
-    //
-    struct sockaddr_in clientaddr;
-    socklen_t clientlen = sizeof(clientaddr);
-    ssize_t len = recvfrom((SOCKET) (uintptr_t) listener->base.fd, buf, buf_size, flags, (struct sockaddr *) &clientaddr, &clientlen);
-    Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
-    if (UNLIKELY(ctx == NULL)) {
-        free(listener);
-        free(buf);
-        return NULL;
-    }
-    SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
-    if (len == -1) {
-        // {Ref, {error, {SysCall, Errno}}}
-        BEGIN_WITH_STACK_HEAP(12, heap);
-        term pid = listener->pid;
-        term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
-        term reply = port_heap_create_reply(&heap, ref, port_heap_create_sys_error_tuple(&heap, RECVFROM_ATOM, errno));
-        port_send_message_nolock(glb, pid, reply);
-        END_WITH_STACK_HEAP(heap, glb);
-    } else {
-        int ensure_packet_avail;
-        if (socket_data->binary) {
-            ensure_packet_avail = term_binary_heap_size(len);
-        } else {
-            ensure_packet_avail = len * 2;
-        }
-        // {Ref, {ok, {{int,int,int,int}, int, binary}}}
-        Heap heap;
-        if (UNLIKELY(memory_init_heap(&heap, 20 + ensure_packet_avail) != MEMORY_GC_OK)) {
-            fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-            AVM_ABORT();
-        }
-        term pid = listener->pid;
-        term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
-        term addr = socket_heap_tuple_from_addr(&heap, htonl(clientaddr.sin_addr.s_addr));
-        term port = term_from_int28(htons(clientaddr.sin_port));
-        term packet = socket_create_packet_term(buf, len, socket_data->binary, &heap, glb);
-        term addr_port_packet = port_heap_create_tuple3(&heap, addr, port, packet);
-        term payload = port_heap_create_ok_tuple(&heap, addr_port_packet);
-        term reply = port_heap_create_reply(&heap, ref, payload);
-        port_send_message_nolock(glb, pid, reply);
-        memory_destroy_heap(&heap, glb);
-    }
-    globalcontext_get_process_unlock(glb, ctx);
-    // See socket_consume_mailbox close path below
-    if (socket_data->passive_listener) {
-        socket_data->passive_listener = NULL;
-        free(listener);
-    }
-    free(buf);
-    // remove the EventListener from the global list and clean up
-    return NULL;
-}
-
-static void do_recv(Context *ctx, term pid, term ref, term length, term timeout, event_handler_t handler)
-{
-    UNUSED(timeout);
-
-    GlobalContext *glb = ctx->global;
-    SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
-    if (socket_data->active) {
-        port_ensure_available(ctx, 12);
-        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, BADARG_ATOM));
-        return;
-    }
-    PassiveRecvListener *listener = malloc(sizeof(PassiveRecvListener));
-    if (IS_NULL_PTR(listener)) {
-        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-        AVM_ABORT();
-    }
-    listener->base.fd = socket_data->sockfd;
-    listener->base.handler = handler;
-    listener->process_id = ctx->process_id;
-    listener->pid = pid;
-    listener->length = term_to_int(length);
-    listener->buffer = socket_data->buffer;
-    listener->ref_ticks = term_to_ref_ticks(ref);
-    sys_register_listener(glb, &listener->base);
-    socket_data->passive_listener = listener;
-}
-
 /**
  * @brief Arm passive overlapped recv (TCP WSARecv or UDP WSARecvFrom).
- * @details No MSG_WAITALL. Never pairs with EventListener on the same SOCKET.
+ * @details TCP with length>0 accumulates via re-arm (OTP MSG_WAITALL-like).
+ * Never pairs with EventListener on the same SOCKET.
  */
 static void arm_passive_iocp_recv(Context *ctx, term pid, term ref, term length, bool is_recvfrom)
 {
@@ -1129,7 +776,7 @@ static void arm_passive_iocp_recv(Context *ctx, term pid, term ref, term length,
         port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, BADARG_ATOM));
         return;
     }
-    if (socket_data->passive_op != NULL || socket_data->passive_listener != NULL) {
+    if (socket_data->passive_op != NULL) {
         port_ensure_available(ctx, 12);
         port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, BADARG_ATOM));
         return;
@@ -1169,6 +816,7 @@ static void arm_passive_iocp_recv(Context *ctx, term pid, term ref, term length,
     op->reply_pid = term_to_local_process_id(pid);
     op->ref_ticks = term_to_ref_ticks(ref);
     op->req_length = req_length;
+    op->bytes_got = 0;
     op->flags = 0;
     op->addr_len = (int) sizeof(op->addr);
 
@@ -1220,19 +868,31 @@ void socket_driver_do_recv(Context *ctx, term pid, term ref, term length, term t
 
 static LPFN_ACCEPTEX win32_get_acceptex(SOCKET listen_s)
 {
+    static volatile LONG state = 0; /* 0=init, 1=loading, 2=ready */
     static LPFN_ACCEPTEX fn = NULL;
-    static int loaded = 0;
-    if (loaded) {
+
+    LONG st = InterlockedCompareExchange(&state, 1, 0);
+    if (st == 2) {
         return fn;
     }
-    loaded = 1;
+    if (st == 1) {
+        /* Another thread is loading; spin briefly (SMP hosts only). */
+        while (InterlockedCompareExchange(&state, 2, 2) != 2) {
+            SwitchToThread();
+        }
+        return fn;
+    }
+
     GUID guid = WSAID_ACCEPTEX;
     DWORD bytes = 0;
-    if (WSAIoctl(listen_s, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid), &fn,
-            sizeof(fn), &bytes, NULL, NULL)
+    LPFN_ACCEPTEX loaded = NULL;
+    if (WSAIoctl(listen_s, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid), &loaded,
+            sizeof(loaded), &bytes, NULL, NULL)
         == SOCKET_ERROR) {
-        fn = NULL;
+        loaded = NULL;
     }
+    fn = loaded;
+    InterlockedExchange(&state, 2);
     return fn;
 }
 
@@ -1243,7 +903,7 @@ void socket_driver_do_accept(Context *ctx, term pid, term ref, term timeout)
     GlobalContext *glb = ctx->global;
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
 
-    if (socket_data->passive_op != NULL || socket_data->passive_listener != NULL) {
+    if (socket_data->passive_op != NULL) {
         port_ensure_available(ctx, 12);
         port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, BADARG_ATOM));
         return;
@@ -1386,34 +1046,8 @@ static NativeHandlerResult socket_consume_mailbox(Context *ctx)
     } else if (cmd_name == globalcontext_make_atom(glb, close_a)) {
         TRACE("close\n");
         port_send_reply(ctx, pid, ref, OK_ATOM);
-        SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
-        // Callbacks (active_recv_callback, passive_recv_callback) are called
-        // while glb->listeners lock is held. They may want to free the
-        // listener, causing a potential double free here.
-        // We acquire the lock on listeners here and set the listeners
-        // to NULL in the socket_data structure to prevent them from freeing
-        // the listeners.
-        synclist_wrlock(&glb->listeners);
-        ActiveRecvListener *active_listener = socket_data->active_listener;
-        PassiveRecvListener *passive_listener = socket_data->passive_listener;
-        socket_data->active_listener = NULL;
-        socket_data->passive_listener = NULL;
-        synclist_unlock(&glb->listeners);
-        if (active_listener) {
-            // Then we unregister, which also acquires the lock. The callbacks
-            // may have returned NULL which means the listener would no longer
-            // be registered, but this will work.
-            sys_unregister_listener(glb, &active_listener->base);
-            // After the listener is unregistered, the callbacks can no longer
-            // be called, so we can eventually free the listener
-            free(active_listener);
-        }
-        if (passive_listener) {
-            sys_unregister_listener(glb, &passive_listener->base);
-            free(passive_listener);
-        }
         socket_driver_do_close(ctx);
-        // We don't need to remove message.
+        /* Message removed by NativeTerminate path. */
         return NativeTerminate;
     } else if (cmd_name == globalcontext_make_atom(glb, sockname_a)) {
         TRACE("sockname\n");
@@ -1786,6 +1420,50 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
         }
         win32_iocp_op_free(op);
         return;
+    }
+
+    /*
+     * Passive TCP exact-length: accumulate short WSARecv completions until
+     * req_length (MSG_WAITALL-like). UDP always completes one datagram.
+     */
+    if (!is_recvfrom && op->req_length > 0) {
+        op->bytes_got += transferred;
+        if (op->bytes_got < op->req_length) {
+            if (ctx == NULL || socket_data == NULL || socket_data->sockfd < 0) {
+                win32_iocp_op_free(op);
+                if (ctx != NULL) {
+                    globalcontext_get_process_unlock(glb, ctx);
+                }
+                return;
+            }
+            memset(&op->overlapped, 0, sizeof(op->overlapped));
+            WSABUF wsabuf;
+            wsabuf.buf = op->buf + op->bytes_got;
+            wsabuf.len = (DWORD) (op->req_length - op->bytes_got);
+            DWORD flags = 0;
+            DWORD xfer = 0;
+            int rc = WSARecv(op->socket, &wsabuf, 1, &xfer, &flags, &op->overlapped, NULL);
+            if (rc == SOCKET_ERROR) {
+                int wsa = WSAGetLastError();
+                if (wsa != WSA_IO_PENDING) {
+                    win32_sock_error();
+                    BEGIN_WITH_STACK_HEAP(16, heap);
+                    term ref = term_from_ref_ticks(op->ref_ticks, &heap);
+                    term reply = port_heap_create_reply(&heap, ref,
+                        port_heap_create_sys_error_tuple(&heap, RECV_ATOM, errno));
+                    port_send_message_nolock(glb, reply_pid, reply);
+                    END_WITH_STACK_HEAP(heap, glb);
+                    globalcontext_get_process_unlock(glb, ctx);
+                    win32_iocp_op_free(op);
+                    return;
+                }
+            }
+            win32_iocp_op_track(glb, op);
+            socket_data->passive_op = op;
+            globalcontext_get_process_unlock(glb, ctx);
+            return;
+        }
+        transferred = op->bytes_got;
     }
 
     TRACE("socket_driver_iocp_complete: passive %s received %lu bytes\n",

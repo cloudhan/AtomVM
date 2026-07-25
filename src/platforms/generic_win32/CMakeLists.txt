@@ -21,7 +21,8 @@
 cmake_minimum_required(VERSION 3.13)
 
 # POSIX file NIFs via CRT + posix_compat shims (see lib/posix_compat, win32_posix.c).
-# Still missing: mkfifo, execve/spawn, tcgetattr, pread/pwrite (optional).
+# pread/pwrite implemented (non-atomic seek/read/write). Still missing: mkfifo,
+# execve/spawn, tcgetattr, posix_select on CRT fds.
 set(HAVE_OPEN 1 CACHE INTERNAL "Have symbol open" FORCE)
 set(HAVE_CLOSE 1 CACHE INTERNAL "Have symbol close" FORCE)
 set(HAVE_OPENDIR 1 CACHE INTERNAL "Have symbol opendir" FORCE)

@@ -61,8 +61,8 @@ if(MSVC)
     target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_TZ_USE_SETENV_FALLBACK=1)
 endif()
 
-# OTP_SOCKET_BSD requires these even though check_symbol_exists fails on MSVC.
-target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC HAVE_SOCKET HAVE_SELECT)
+# OTP_SOCKET_BSD / otp_net: Winsock provides socket, select, gethostname.
+target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC HAVE_SOCKET HAVE_SELECT HAVE_GETHOSTNAME)
 target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC libAtomVM ws2_32 mswsock)
 target_include_directories(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 

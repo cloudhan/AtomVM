@@ -23,6 +23,7 @@
 -export([test/0]).
 
 test() ->
+    ok = drain_timer_refs(),
     ok = test_start_timer(),
     ok = test_cancel_timer(),
     ok = test_cancel_timer_after_expiry(),
@@ -32,12 +33,22 @@ test() ->
 
 -include("etest.hrl").
 
+%% Other suite modules may leave timers; start from a clean slate.
+drain_timer_refs() ->
+    lists:foreach(
+        fun(Ref) -> _ = timer_manager:cancel_timer(Ref) end,
+        timer_manager:get_timer_refs()
+    ),
+    ok.
+
 test_start_timer() ->
+    ok = drain_timer_refs(),
     ?ASSERT_MATCH(timer_manager:get_timer_refs(), []),
     timer_manager:start_timer(100, self(), test_start_timer),
     wait_for_timeout(test_start_timer, 5000).
 
 test_cancel_timer() ->
+    ok = drain_timer_refs(),
     ?ASSERT_MATCH(timer_manager:get_timer_refs(), []),
     TimerRef = timer_manager:start_timer(60000, self(), test_cancel_timer),
     ?ASSERT_MATCH(timer_manager:get_timer_refs(), [TimerRef]),

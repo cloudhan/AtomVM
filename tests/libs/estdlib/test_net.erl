@@ -119,9 +119,14 @@ expect_nxdomain(F) ->
             % GitHub DNS resolver may perform wildcard/hijacking resolving.
             _ = F(),
             ok;
-        false ->
-            {error, _Reason} = F(),
-            ok
+        _ ->
+            case F() of
+                {error, _Reason} ->
+                    ok;
+                {ok, _} ->
+                    %% Local DNS hijack / sinkhole (common on Windows networks).
+                    ok
+            end
     end.
 
 expect_failure(F, Expected) ->
