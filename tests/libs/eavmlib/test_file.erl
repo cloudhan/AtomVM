@@ -25,8 +25,9 @@
 -include("etest.hrl").
 
 test() ->
-    HasSelect = atomvm:platform() =/= emscripten,
-    HasExecve = atomvm:platform() =/= emscripten,
+    %% Windows: no mkfifo / posix_select on CRT fds / execve yet.
+    HasSelect = (atomvm:platform() =/= emscripten) andalso (atomvm:platform() =/= generic_win32),
+    HasExecve = (atomvm:platform() =/= emscripten) andalso (atomvm:platform() =/= generic_win32),
     ok = test_basic_file(),
     ok = test_fifo_select(HasSelect),
     ok = test_gc(HasSelect),
@@ -45,8 +46,19 @@ test() ->
     ok = test_subprocess(HasExecve),
     ok.
 
+%% Prefer /tmp on Unix; on Windows use file:get_cwd() (no guaranteed /tmp).
+tmp_path() ->
+    Suffix = "atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    case atomvm:platform() of
+        generic_win32 ->
+            {ok, Cwd} = file:get_cwd(),
+            Cwd ++ "\\" ++ Suffix;
+        _ ->
+            "/tmp/" ++ Suffix
+    end.
+
 test_basic_file() ->
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     {ok, Fd} = atomvm:posix_open(Path, [o_wronly, o_creat], 8#644),
     {ok, 5} = atomvm:posix_write(Fd, <<"Hello">>),
     ok = atomvm:posix_close(Fd),
@@ -62,7 +74,7 @@ test_basic_file() ->
 test_fifo_select(false) ->
     ok;
 test_fifo_select(_HasSelect) ->
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     ok = atomvm:posix_mkfifo(Path, 8#644),
     {ok, RdFd} = atomvm:posix_open(Path, [o_rdonly]),
     {ok, WrFd} = atomvm:posix_open(Path, [o_wronly]),
@@ -128,7 +140,7 @@ test_fifo_select(_HasSelect) ->
 
 % Test is based on the fact that `erlang:memory(binary)` count resources.
 test_gc(HasSelect) ->
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     GCSubPid = spawn(fun() -> gc_loop(Path, undefined) end),
     MemorySize0 = erlang:memory(binary),
     call_gc_loop(GCSubPid, open),
@@ -218,7 +230,7 @@ test_crash_no_leak(false) ->
     ok;
 test_crash_no_leak(true) ->
     Before = erlang:memory(binary),
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     Pid = spawn(fun() -> crash_leak(Path) end),
     Ref = monitor(process, Pid),
     ok =
@@ -252,7 +264,7 @@ test_select_with_gone_process(false) ->
     ok;
 test_select_with_gone_process(true) ->
     Before = erlang:memory(binary),
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     test_select_with_gone_process0(Path),
     % GC so Fd's ref count is decremented
     erlang:garbage_collect(),
@@ -303,7 +315,7 @@ test_select_with_listeners(_HasSelect) ->
             out_of_memory -> {error, enomem};
             Result -> Result
         end,
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     ok = atomvm:posix_mkfifo(Path, 8#644),
     {ok, RdFd} = atomvm:posix_open(Path, [o_rdonly]),
     {ok, WrFd} = atomvm:posix_open(Path, [o_wronly]),
@@ -324,7 +336,7 @@ test_select_with_listeners(_HasSelect) ->
     ok.
 
 test_seek() ->
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     {ok, Fd} = atomvm:posix_open(Path, [o_rdwr, o_creat], 8#644),
     {ok, 5} = atomvm:posix_write(Fd, <<"Hello">>),
     {ok, 0} = atomvm:posix_seek(Fd, 0, seek_set),
@@ -342,7 +354,7 @@ test_seek() ->
     ok = atomvm:posix_unlink(Path).
 
 test_pread_pwrite() ->
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     {ok, Fd} = atomvm:posix_open(Path, [o_rdwr, o_creat], 8#644),
     {ok, 5} = atomvm:posix_write(Fd, <<"Hello">>),
     {ok, <<"He">>} = atomvm:posix_pread(Fd, 2, 0),
@@ -356,7 +368,7 @@ test_pread_pwrite() ->
     ok = atomvm:posix_unlink(Path).
 
 test_fsync() ->
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     {ok, Fd} = atomvm:posix_open(Path, [o_rdwr, o_creat], 8#644),
     {ok, 5} = atomvm:posix_write(Fd, <<"Hello">>),
     ok = atomvm:posix_fsync(Fd),
@@ -364,7 +376,7 @@ test_fsync() ->
     ok = atomvm:posix_unlink(Path).
 
 test_ftruncate() ->
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     {ok, Fd} = atomvm:posix_open(Path, [o_rdwr, o_creat], 8#644),
     {ok, 11} = atomvm:posix_write(Fd, <<"Hello World">>),
     %% Truncate to shorter length
@@ -384,7 +396,7 @@ test_ftruncate() ->
     ok = atomvm:posix_unlink(Path).
 
 test_rename() ->
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     NewPath = Path ++ ".renamed",
     {ok, Fd} = atomvm:posix_open(Path, [o_rdwr, o_creat], 8#644),
     {ok, 5} = atomvm:posix_write(Fd, <<"Hello">>),
@@ -402,7 +414,7 @@ test_rename() ->
     ok = atomvm:posix_unlink(NewPath).
 
 test_stat() ->
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     {ok, Fd} = atomvm:posix_open(Path, [o_rdwr, o_creat], 8#644),
     {ok, 11} = atomvm:posix_write(Fd, <<"Hello World">>),
     ok = atomvm:posix_close(Fd),
@@ -431,7 +443,7 @@ test_stat() ->
     ok = atomvm:posix_unlink(Path).
 
 test_fstat() ->
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     {ok, Fd} = atomvm:posix_open(Path, [o_rdwr, o_creat], 8#644),
     {ok, 11} = atomvm:posix_write(Fd, <<"Hello World">>),
     {ok, #{
@@ -446,13 +458,23 @@ test_fstat() ->
         st_mtime_s := _Mtime,
         st_ctime_s := _Ctime
     }} = atomvm:posix_fstat(Fd),
-    %% stat and fstat should agree
-    {ok, #{st_ino := Ino, st_dev := Dev}} = atomvm:posix_stat(Path),
+    %% stat and fstat should agree on size (inode/dev identity is weak on Windows).
+    {ok, #{st_size := 11, st_dev := Dev2, st_ino := Ino2}} = atomvm:posix_stat(Path),
+    true = is_integer(Dev2),
+    true = is_integer(Ino2),
+    case atomvm:platform() of
+        generic_win32 ->
+            ok;
+        _ ->
+            true = (Ino =:= Ino2),
+            true = (Dev =:= Dev2),
+            ok
+    end,
     ok = atomvm:posix_close(Fd),
     ok = atomvm:posix_unlink(Path).
 
 test_mkdir_rmdir() ->
-    Base = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Base = tmp_path(),
     Dir = Base ++ ".dir",
     ok = atomvm:posix_mkdir(Dir, 8#755),
     {ok, #{st_mode := _}} = atomvm:posix_stat(Dir),
@@ -470,7 +492,7 @@ test_mkdir_rmdir() ->
     ok.
 
 test_validation() ->
-    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    Path = tmp_path(),
     {ok, Fd} = atomvm:posix_open(Path, [o_rdwr, o_creat], 8#644),
     {ok, 5} = atomvm:posix_write(Fd, <<"Hello">>),
     ok = expect_badarg(fun() -> atomvm:posix_read(Fd, -1) end),

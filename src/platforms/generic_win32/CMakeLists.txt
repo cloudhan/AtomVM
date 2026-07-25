@@ -20,29 +20,31 @@
 
 cmake_minimum_required(VERSION 3.13)
 
-# File/posix NIFs remain off on Windows MVP. Sockets use Winsock (see lib/CMakeLists).
-set(HAVE_OPEN "" CACHE INTERNAL "Have symbol open" FORCE)
-set(HAVE_CLOSE "" CACHE INTERNAL "Have symbol close" FORCE)
-set(HAVE_OPENDIR "" CACHE INTERNAL "Have symbol opendir" FORCE)
-set(HAVE_CLOSEDIR "" CACHE INTERNAL "Have symbol closedir" FORCE)
-set(HAVE_READDIR "" CACHE INTERNAL "Have symbol readdir" FORCE)
+# POSIX file NIFs via CRT + posix_compat shims (see lib/posix_compat, win32_posix.c).
+# Still missing: mkfifo, execve/spawn, tcgetattr, pread/pwrite (optional).
+set(HAVE_OPEN 1 CACHE INTERNAL "Have symbol open" FORCE)
+set(HAVE_CLOSE 1 CACHE INTERNAL "Have symbol close" FORCE)
+set(HAVE_OPENDIR 1 CACHE INTERNAL "Have symbol opendir" FORCE)
+set(HAVE_CLOSEDIR 1 CACHE INTERNAL "Have symbol closedir" FORCE)
+set(HAVE_READDIR 1 CACHE INTERNAL "Have symbol readdir" FORCE)
 set(HAVE_MKFIFO "" CACHE INTERNAL "Have symbol mkfifo" FORCE)
-set(HAVE_UNLINK "" CACHE INTERNAL "Have symbol unlink" FORCE)
+set(HAVE_UNLINK 1 CACHE INTERNAL "Have symbol unlink" FORCE)
 set(HAVE_EXECVE "" CACHE INTERNAL "Have symbol execve" FORCE)
 set(HAVE_CLOSEFROM "" CACHE INTERNAL "Have symbol closefrom" FORCE)
-set(HAVE_GETCWD "" CACHE INTERNAL "Have symbol getcwd" FORCE)
+set(HAVE_GETCWD 1 CACHE INTERNAL "Have symbol getcwd" FORCE)
+set(HAVE_PATH_MAX 1 CACHE INTERNAL "Have symbol PATH_MAX" FORCE)
 set(HAVE_CLOCK_SETTIME "" CACHE INTERNAL "Have symbol clock_settime" FORCE)
 set(HAVE_SETTIMEOFDAY "" CACHE INTERNAL "Have symbol settimeofday" FORCE)
-set(HAVE_LSEEK "" CACHE INTERNAL "Have symbol lseek" FORCE)
-set(HAVE_PREAD "" CACHE INTERNAL "Have symbol pread" FORCE)
-set(HAVE_PWRITE "" CACHE INTERNAL "Have symbol pwrite" FORCE)
-set(HAVE_FSYNC "" CACHE INTERNAL "Have symbol fsync" FORCE)
-set(HAVE_FTRUNCATE "" CACHE INTERNAL "Have symbol ftruncate" FORCE)
-set(HAVE_RENAME "" CACHE INTERNAL "Have symbol rename" FORCE)
-set(HAVE_STAT "" CACHE INTERNAL "Have symbol stat" FORCE)
-set(HAVE_FSTAT "" CACHE INTERNAL "Have symbol fstat" FORCE)
-set(HAVE_MKDIR "" CACHE INTERNAL "Have symbol mkdir" FORCE)
-set(HAVE_RMDIR "" CACHE INTERNAL "Have symbol rmdir" FORCE)
+set(HAVE_LSEEK 1 CACHE INTERNAL "Have symbol lseek" FORCE)
+set(HAVE_PREAD 1 CACHE INTERNAL "Have symbol pread" FORCE)
+set(HAVE_PWRITE 1 CACHE INTERNAL "Have symbol pwrite" FORCE)
+set(HAVE_FSYNC 1 CACHE INTERNAL "Have symbol fsync" FORCE)
+set(HAVE_FTRUNCATE 1 CACHE INTERNAL "Have symbol ftruncate" FORCE)
+set(HAVE_RENAME 1 CACHE INTERNAL "Have symbol rename" FORCE)
+set(HAVE_STAT 1 CACHE INTERNAL "Have symbol stat" FORCE)
+set(HAVE_FSTAT 1 CACHE INTERNAL "Have symbol fstat" FORCE)
+set(HAVE_MKDIR 1 CACHE INTERNAL "Have symbol mkdir" FORCE)
+set(HAVE_RMDIR 1 CACHE INTERNAL "Have symbol rmdir" FORCE)
 set(HAVE_TCGETATTR "" CACHE INTERNAL "Have symbol tcgetattr" FORCE)
 
 add_executable(AtomVM main.c)
@@ -75,6 +77,8 @@ endif()
 add_subdirectory(../../libAtomVM libAtomVM)
 # sys/socket.h probes fail on MSVC; enable OTP_SOCKET_BSD via Winsock instead.
 target_compile_definitions(libAtomVM PUBLIC HAVE_SOCKET HAVE_SELECT)
+# posix_nifs includes <unistd.h>/<dirent.h> — provide MSVC shims.
+target_include_directories(libAtomVM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/lib/posix_compat)
 target_link_libraries(AtomVM PRIVATE libAtomVM)
 
 set(
