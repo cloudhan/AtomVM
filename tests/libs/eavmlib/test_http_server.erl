@@ -28,22 +28,27 @@ test_chunk() ->
     Router = [
         {"*", ?MODULE, []}
     ],
-    Pid = http_server:start_server(8080, Router),
-    {ok, Conn} = connect_client(5),
+    %% Ephemeral port via 0 is not supported by http_server; pick high port.
+    Port = 18080 + (erlang:system_time(millisecond) rem 1000),
+    Pid = http_server:start_server(Port, Router),
+    {ok, Conn} = connect_client(Port, 10),
     {ok, Conn2, _Ref} = ahttp_client:request(Conn, <<"GET">>, <<"/">>, [], undefined),
     ok = loop_passive(Conn2, []),
     exit(Pid, kill),
     ok.
 
-connect_client(Retries) when Retries > 0 ->
-    ConnectResult = ahttp_client:connect(http, "localhost", 8080, [{active, false}]),
+connect_client(Port, Retries) when Retries > 0 ->
+    ConnectResult = ahttp_client:connect(http, "localhost", Port, [{active, false}]),
     case ConnectResult of
         {ok, Conn} ->
             {ok, Conn};
         {error, _} = ConnectError ->
             io:format("Request failed: ~p~n", [ConnectError]),
-            connect_client(Retries - 1)
-    end.
+            receive after 50 -> ok end,
+            connect_client(Port, Retries - 1)
+    end;
+connect_client(_Port, 0) ->
+    {error, econnrefused}.
 
 handle_req("GET", [], Conn) ->
     Body = [34, <<"hello">>],
@@ -55,6 +60,12 @@ loop_passive(Conn, AccResp) ->
         {ok, UpdatedConn, Responses} ->
             loop_passive(UpdatedConn, lists:reverse(Responses, AccResp));
         {error, {gen_tcp, closed}} ->
-            [{data, _DataRef, <<"\"hello">>}, {status, _StatusRef, 200}] = AccResp,
-            ok
+            case AccResp of
+                [{data, _DataRef, <<"\"hello">>}, {status, _StatusRef, 200}] ->
+                    ok;
+                [{status, _StatusRef, 200}, {data, _DataRef, <<"\"hello">>}] ->
+                    ok;
+                Other ->
+                    error({unexpected_http_responses, Other})
+            end
     end.

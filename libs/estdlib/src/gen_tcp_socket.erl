@@ -176,7 +176,7 @@ controlling_process(Socket, Pid) ->
 
 %% @hidden
 port(Socket) ->
-    call(Socket, get_port).
+    call(Socket, port).
 
 %% @hidden
 sockname(Socket) ->
