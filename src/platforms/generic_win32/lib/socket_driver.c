@@ -39,6 +39,7 @@
 #include "scheduler.h"
 #include "sys.h"
 #include <errno.h>
+#include <mswsock.h>
 
 // #define ENABLE_TRACE
 #include "trace.h"
@@ -1212,100 +1213,27 @@ void socket_driver_do_recv(Context *ctx, term pid, term ref, term length, term t
 }
 
 //
-// accept
+// accept (AcceptEx on IOCP)
 //
 
-static EventListener *accept_callback(GlobalContext *glb, EventListener *base_listener)
+#define ACCEPTEX_ADDR_LEN ((int) (sizeof(struct sockaddr_storage) + 16))
+
+static LPFN_ACCEPTEX win32_get_acceptex(SOCKET listen_s)
 {
-    PassiveRecvListener *listener = GET_LIST_ENTRY(base_listener, PassiveRecvListener, base);
-
-    //
-    // accept the connection
-    //
-    struct sockaddr_in clientaddr;
-    socklen_t clientlen = sizeof(clientaddr);
-    SOCKET accepted
-        = accept((SOCKET) (uintptr_t) listener->base.fd, (struct sockaddr *) &clientaddr, &clientlen);
-    int fd = (accepted == INVALID_SOCKET) ? -1 : (int) accepted;
-    if (fd == -1) {
-        win32_sock_error();
+    static LPFN_ACCEPTEX fn = NULL;
+    static int loaded = 0;
+    if (loaded) {
+        return fn;
     }
-    Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
-    SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
-    EventListener *result = NULL;
-    if (fd == -1) {
-        // {Ref, {error, {SysCall, Errno}}}
-        BEGIN_WITH_STACK_HEAP(12, heap);
-        term pid = listener->pid;
-        term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
-        term reply = port_heap_create_reply(&heap, ref, port_heap_create_sys_error_tuple(&heap, ACCEPT_ATOM, errno));
-        port_send_message_nolock(glb, pid, reply);
-        END_WITH_STACK_HEAP(heap, glb);
-    } else {
-        TRACE("socket_driver|accept_callback: accepted connection.  fd: %i\n", fd);
-
-        /* Accepted sockets inherit no nonblocking mode on Windows; force it. */
-        if (otp_socket_os_set_nonblock(fd) == -1) {
-            otp_socket_os_close(fd);
-            BEGIN_WITH_STACK_HEAP(12, heap);
-            term pid_err = listener->pid;
-            term ref_err = term_from_ref_ticks(listener->ref_ticks, &heap);
-            term reply_err = port_heap_create_reply(
-                &heap, ref_err, port_heap_create_sys_error_tuple(&heap, FCNTL_ATOM, errno));
-            port_send_message_nolock(glb, pid_err, reply_err);
-            END_WITH_STACK_HEAP(heap, glb);
-            goto accept_done;
-        }
-
-        term pid = listener->pid;
-        SocketDriverData *new_socket_data = socket_driver_create_data();
-        new_socket_data->sockfd = fd;
-        new_socket_data->proto = socket_data->proto;
-        new_socket_data->active = socket_data->active;
-        new_socket_data->binary = socket_data->binary;
-        new_socket_data->buffer = socket_data->buffer;
-        new_socket_data->controlling_process = pid;
-
-        globalcontext_get_process_unlock(glb, ctx);
-        Context *new_ctx = create_accepting_socket(glb, new_socket_data);
-        ctx = globalcontext_get_process_lock(glb, listener->process_id);
-        if (UNLIKELY(ctx == NULL)) {
-            free(listener);
-            return NULL;
-        }
-        if (new_socket_data->active) {
-            /* IOCP active arm on accepted socket; do not return a poll listener. */
-            if (!arm_active_tcp_recv(new_ctx)) {
-                BEGIN_WITH_STACK_HEAP(12, heap);
-                term ref_err = term_from_ref_ticks(listener->ref_ticks, &heap);
-                term reply_err = port_heap_create_reply(&heap, ref_err,
-                    port_heap_create_error_tuple(&heap, ERROR_ATOM));
-                port_send_message_nolock(glb, pid, reply_err);
-                END_WITH_STACK_HEAP(heap, glb);
-                mailbox_send(new_ctx, globalcontext_make_atom(glb, close_internal));
-                goto accept_done;
-            }
-            result = NULL;
-        }
-
-        // {Ref, Socket}
-        term socket_pid = term_port_from_local_process_id(new_ctx->process_id);
-        BEGIN_WITH_STACK_HEAP(10, heap);
-        term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
-        term payload = port_heap_create_ok_tuple(&heap, socket_pid);
-        term reply = port_heap_create_reply(&heap, ref, payload);
-        port_send_message_nolock(glb, pid, reply);
-        END_WITH_STACK_HEAP(heap, glb);
+    loaded = 1;
+    GUID guid = WSAID_ACCEPTEX;
+    DWORD bytes = 0;
+    if (WSAIoctl(listen_s, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid), &fn,
+            sizeof(fn), &bytes, NULL, NULL)
+        == SOCKET_ERROR) {
+        fn = NULL;
     }
-accept_done:
-    globalcontext_get_process_unlock(glb, ctx);
-    // See socket_consume_mailbox close path below
-    if (socket_data->passive_listener) {
-        socket_data->passive_listener = NULL;
-        free(listener);
-    }
-    // remove the EventListener from the global list and replace it if needed
-    return result;
+    return fn;
 }
 
 void socket_driver_do_accept(Context *ctx, term pid, term ref, term timeout)
@@ -1314,23 +1242,76 @@ void socket_driver_do_accept(Context *ctx, term pid, term ref, term timeout)
 
     GlobalContext *glb = ctx->global;
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
-    //
-    // Create an event listener with request-specific data, and append to the global list
-    //
-    PassiveRecvListener *listener = malloc(sizeof(PassiveRecvListener));
-    if (IS_NULL_PTR(listener)) {
+
+    if (socket_data->passive_op != NULL || socket_data->passive_listener != NULL) {
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, BADARG_ATOM));
+        return;
+    }
+
+    SOCKET listen_s = (SOCKET) (uintptr_t) socket_data->sockfd;
+    LPFN_ACCEPTEX AcceptExFn = win32_get_acceptex(listen_s);
+    if (AcceptExFn == NULL) {
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, ERROR_ATOM));
+        return;
+    }
+
+    if (!win32_iocp_associate_socket(glb, listen_s)) {
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, ERROR_ATOM));
+        return;
+    }
+
+    SOCKET accept_s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (accept_s == INVALID_SOCKET) {
+        win32_sock_error();
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_sys_error_tuple(ctx, ACCEPT_ATOM, errno));
+        return;
+    }
+
+    size_t addr_buf_len = (size_t) (2 * ACCEPTEX_ADDR_LEN);
+    struct Win32IocpOp *op = win32_iocp_op_alloc(Win32IocpOpDriverAccept);
+    if (IS_NULL_PTR(op)) {
+        closesocket(accept_s);
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
         AVM_ABORT();
     }
-    listener->base.fd = socket_data->sockfd;
-    listener->base.handler = accept_callback;
-    listener->process_id = ctx->process_id;
-    listener->pid = pid;
-    listener->length = 0;
-    listener->buffer = 0;
-    listener->ref_ticks = term_to_ref_ticks(ref);
-    sys_register_listener(glb, &listener->base);
-    socket_data->passive_listener = listener;
+    op->buf = malloc(addr_buf_len);
+    if (IS_NULL_PTR(op->buf)) {
+        closesocket(accept_s);
+        win32_iocp_op_free(op);
+        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+        AVM_ABORT();
+    }
+    op->buf_len = (DWORD) addr_buf_len;
+    op->process_id = ctx->process_id;
+    op->socket = listen_s;
+    op->accept_socket = accept_s;
+    op->active = false;
+    op->binary = socket_data->binary;
+    op->buffer_pref = socket_data->buffer;
+    op->reply_pid = term_to_local_process_id(pid);
+    op->ref_ticks = term_to_ref_ticks(ref);
+    op->req_length = 0;
+    op->flags = 0;
+
+    DWORD bytes_received = 0;
+    BOOL ok = AcceptExFn(listen_s, accept_s, op->buf, 0, (DWORD) ACCEPTEX_ADDR_LEN,
+        (DWORD) ACCEPTEX_ADDR_LEN, &bytes_received, &op->overlapped);
+    if (!ok) {
+        int wsa = WSAGetLastError();
+        if (wsa != WSA_IO_PENDING) {
+            win32_sock_error();
+            win32_iocp_op_free(op); /* closes accept_s */
+            port_ensure_available(ctx, 12);
+            port_send_reply(ctx, pid, ref, port_create_sys_error_tuple(ctx, ACCEPT_ATOM, errno));
+            return;
+        }
+    }
+    win32_iocp_op_track(glb, op);
+    socket_data->passive_op = op;
 }
 
 static NativeHandlerResult socket_consume_mailbox(Context *ctx)
@@ -1512,12 +1493,14 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
         return;
     }
 
-    if (op->kind != Win32IocpOpDriverRecv && op->kind != Win32IocpOpDriverRecvFrom) {
+    if (op->kind != Win32IocpOpDriverRecv && op->kind != Win32IocpOpDriverRecvFrom
+        && op->kind != Win32IocpOpDriverAccept) {
         win32_iocp_op_free(op);
         return;
     }
 
     bool is_recvfrom = (op->kind == Win32IocpOpDriverRecvFrom);
+    bool is_accept = (op->kind == Win32IocpOpDriverAccept);
     bool is_active = op->active;
     term syscall_atom = is_recvfrom ? RECVFROM_ATOM : RECV_ATOM;
 
@@ -1533,6 +1516,114 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
                 socket_data->active_op = NULL;
             }
         }
+    }
+
+    /* -------- AcceptEx: {ok, SocketPort} -------- */
+    if (is_accept) {
+        term reply_pid = term_from_local_process_id((uint32_t) op->reply_pid);
+        if (!ok || ctx == NULL || socket_data == NULL) {
+            if (ctx != NULL) {
+                BEGIN_WITH_STACK_HEAP(12, heap);
+                term ref = term_from_ref_ticks(op->ref_ticks, &heap);
+                if (!ok) {
+                    WSASetLastError(wsa_err ? wsa_err : (int) GetLastError());
+                    win32_sock_error();
+                    term reply = port_heap_create_reply(
+                        &heap, ref, port_heap_create_sys_error_tuple(&heap, ACCEPT_ATOM, errno));
+                    port_send_message_nolock(glb, reply_pid, reply);
+                } else {
+                    term reply = port_heap_create_reply(
+                        &heap, ref, port_heap_create_error_tuple(&heap, ERROR_ATOM));
+                    port_send_message_nolock(glb, reply_pid, reply);
+                }
+                END_WITH_STACK_HEAP(heap, glb);
+                globalcontext_get_process_unlock(glb, ctx);
+            }
+            win32_iocp_op_free(op);
+            return;
+        }
+
+        SOCKET accepted = op->accept_socket;
+        op->accept_socket = INVALID_SOCKET; /* ownership moves to new port */
+
+        /* Required after AcceptEx so the socket behaves as a fully connected socket. */
+        SOCKET listen_s = op->socket;
+        if (setsockopt(accepted, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char *) &listen_s,
+                sizeof(listen_s))
+            == SOCKET_ERROR) {
+            win32_sock_error();
+            closesocket(accepted);
+            BEGIN_WITH_STACK_HEAP(12, heap);
+            term ref = term_from_ref_ticks(op->ref_ticks, &heap);
+            term reply = port_heap_create_reply(
+                &heap, ref, port_heap_create_sys_error_tuple(&heap, ACCEPT_ATOM, errno));
+            port_send_message_nolock(glb, reply_pid, reply);
+            END_WITH_STACK_HEAP(heap, glb);
+            globalcontext_get_process_unlock(glb, ctx);
+            win32_iocp_op_free(op);
+            return;
+        }
+
+        int fd = (int) accepted;
+        if (otp_socket_os_set_nonblock(fd) == -1) {
+            otp_socket_os_close(fd);
+            BEGIN_WITH_STACK_HEAP(12, heap);
+            term ref = term_from_ref_ticks(op->ref_ticks, &heap);
+            term reply = port_heap_create_reply(
+                &heap, ref, port_heap_create_sys_error_tuple(&heap, FCNTL_ATOM, errno));
+            port_send_message_nolock(glb, reply_pid, reply);
+            END_WITH_STACK_HEAP(heap, glb);
+            globalcontext_get_process_unlock(glb, ctx);
+            win32_iocp_op_free(op);
+            return;
+        }
+
+        TRACE("socket_driver_iocp_complete: AcceptEx fd=%i\n", fd);
+
+        term pid = reply_pid;
+        SocketDriverData *new_socket_data = socket_driver_create_data();
+        new_socket_data->sockfd = fd;
+        new_socket_data->proto = socket_data->proto;
+        new_socket_data->active = socket_data->active;
+        new_socket_data->binary = socket_data->binary;
+        new_socket_data->buffer = socket_data->buffer;
+        new_socket_data->controlling_process = pid;
+
+        int32_t listen_pid = op->process_id;
+        uint64_t ref_ticks = op->ref_ticks;
+        win32_iocp_op_free(op);
+
+        globalcontext_get_process_unlock(glb, ctx);
+        Context *new_ctx = create_accepting_socket(glb, new_socket_data);
+        ctx = globalcontext_get_process_lock(glb, listen_pid);
+        if (UNLIKELY(ctx == NULL)) {
+            mailbox_send(new_ctx, globalcontext_make_atom(glb, close_internal));
+            return;
+        }
+
+        if (new_socket_data->active) {
+            if (!arm_active_tcp_recv(new_ctx)) {
+                BEGIN_WITH_STACK_HEAP(12, heap);
+                term ref = term_from_ref_ticks(ref_ticks, &heap);
+                term reply = port_heap_create_reply(
+                    &heap, ref, port_heap_create_error_tuple(&heap, ERROR_ATOM));
+                port_send_message_nolock(glb, pid, reply);
+                END_WITH_STACK_HEAP(heap, glb);
+                mailbox_send(new_ctx, globalcontext_make_atom(glb, close_internal));
+                globalcontext_get_process_unlock(glb, ctx);
+                return;
+            }
+        }
+
+        term socket_pid = term_port_from_local_process_id(new_ctx->process_id);
+        BEGIN_WITH_STACK_HEAP(10, heap);
+        term ref = term_from_ref_ticks(ref_ticks, &heap);
+        term payload = port_heap_create_ok_tuple(&heap, socket_pid);
+        term reply = port_heap_create_reply(&heap, ref, payload);
+        port_send_message_nolock(glb, pid, reply);
+        END_WITH_STACK_HEAP(heap, glb);
+        globalcontext_get_process_unlock(glb, ctx);
+        return;
     }
 
     /* -------- Active TCP: {tcp,...} / {tcp_closed,...} + re-arm -------- */

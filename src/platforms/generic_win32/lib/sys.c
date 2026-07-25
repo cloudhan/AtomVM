@@ -28,6 +28,9 @@
 #include "otp_net.h"
 #include "otp_socket.h"
 #include "otp_socket_platform.h"
+#if ATOMVM_HAS_MBEDTLS
+#include "otp_ssl.h"
+#endif
 #include "platform_defaultatoms.h"
 #include "resources.h"
 #include "smp.h"
@@ -142,6 +145,7 @@ struct Win32IocpOp *win32_iocp_op_alloc(enum Win32IocpOpKind kind)
     op->kind = kind;
     op->cancelled = false;
     op->addr_len = (int) sizeof(op->addr);
+    op->accept_socket = INVALID_SOCKET;
     return op;
 }
 
@@ -149,6 +153,10 @@ void win32_iocp_op_free(struct Win32IocpOp *op)
 {
     if (IS_NULL_PTR(op)) {
         return;
+    }
+    if (op->accept_socket != INVALID_SOCKET) {
+        closesocket(op->accept_socket);
+        op->accept_socket = INVALID_SOCKET;
     }
     free(op->buf);
     free(op);
@@ -202,6 +210,7 @@ static bool win32_iocp_drain_one(GlobalContext *glb, struct GenericWin32Platform
             break;
         case Win32IocpOpDriverRecv:
         case Win32IocpOpDriverRecvFrom:
+        case Win32IocpOpDriverAccept:
             if (op->cancelled || (!ok && GetLastError() == ERROR_OPERATION_ABORTED)) {
                 win32_iocp_op_free(op);
             } else {
@@ -291,6 +300,9 @@ void sys_init_platform(GlobalContext *glb)
 
     otp_net_init(glb);
     otp_socket_init(glb);
+#if ATOMVM_HAS_MBEDTLS
+    otp_ssl_init(glb);
+#endif
 }
 
 void sys_free_platform(GlobalContext *glb)

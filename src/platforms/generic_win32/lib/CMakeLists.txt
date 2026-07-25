@@ -41,6 +41,7 @@ set(SOURCE_FILES
     socket_driver.c
     sys.c
     win32_compat.c
+    win32_posix.c
     ../../../libAtomVM/inet.c
     ../../../libAtomVM/otp_net.c
     ../../../libAtomVM/otp_socket.c
@@ -62,7 +63,7 @@ endif()
 
 # OTP_SOCKET_BSD requires these even though check_symbol_exists fails on MSVC.
 target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC HAVE_SOCKET HAVE_SELECT)
-target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC libAtomVM ws2_32)
+target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC libAtomVM ws2_32 mswsock)
 target_include_directories(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 # MbedTLS: prefer system/vcpkg package; otherwise fetch (default on Windows).
@@ -99,12 +100,13 @@ if (MbedTLS_FOUND)
         set(_avm_mbedcrypto_for_check mbedcrypto)
     endif()
     target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC ATOMVM_HAS_MBEDTLS)
-    # otp_ssl requires otp_socket platform headers/backends; sockets are not on
-    # Windows MVP yet. Ship crypto NIFs without SSL transport.
+    # Crypto + SSL transport (otp_socket Winsock backend is available).
     target_sources(libAtomVM${PLATFORM_LIB_SUFFIX}
         PRIVATE
         ../../../libAtomVM/otp_crypto.c
         ../../../libAtomVM/otp_crypto.h
+        ../../../libAtomVM/otp_ssl.c
+        ../../../libAtomVM/otp_ssl.h
     )
     # PSA: try_compile often fails with ALIAS/imported deps; for FetchContent mbedtls 3.x
     # PSA is enabled by default — set explicitly when using fetched tree.

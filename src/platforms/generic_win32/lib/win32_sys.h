@@ -53,12 +53,12 @@ extern "C" {
  * - IOCP hub: wait / wake / driver completions (GetQueuedCompletionStatus).
  * - Readiness plane: enif_select / otp_socket via WSAPoll only.
  *   NIF sockets are NEVER CreateIoCompletionPort-associated.
- * - Completion plane (L2b): socket_driver posts real WSARecv/WSARecvFrom
- *   with buffers; listen accept stays on EventListener + WSAPoll (AcceptEx later).
+ * - Completion plane (L2b): socket_driver posts real WSARecv/WSARecvFrom/AcceptEx
+ *   with buffers. NIF readiness stays on WSAPoll.
  * - One SOCKET, one plane.
  */
 
-/* Pollable listener fd for accept (listen sockets). Recv uses IOCP ops. */
+/* Pollable listener fd (legacy/unused for driver recv/accept; kept for API). */
 typedef int listener_event_t;
 
 struct EventListener
@@ -78,6 +78,7 @@ enum Win32IocpOpKind
     Win32IocpOpWake = 1,
     Win32IocpOpDriverRecv = 2, /* TCP WSARecv completion */
     Win32IocpOpDriverRecvFrom = 3, /* UDP WSARecvFrom completion */
+    Win32IocpOpDriverAccept = 4, /* TCP AcceptEx completion */
 };
 
 /**
@@ -108,6 +109,8 @@ struct Win32IocpOp
     /* RecvFrom peer */
     struct sockaddr_storage addr;
     int addr_len;
+    /* AcceptEx: pre-created client socket (INVALID_SOCKET if unused) */
+    SOCKET accept_socket;
 };
 
 struct GenericWin32PlatformData
