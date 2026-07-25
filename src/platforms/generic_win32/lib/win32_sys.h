@@ -143,11 +143,17 @@ struct GenericWin32PlatformData
 
 bool win32_iocp_associate_socket(GlobalContext *glb, SOCKET s);
 
+/**
+ * @brief Drop SOCKET from associate tracking after close (handles are reused).
+ */
+void win32_iocp_forget_socket(GlobalContext *glb, SOCKET s);
+
 struct Win32IocpOp *win32_iocp_op_alloc(enum Win32IocpOpKind kind);
 void win32_iocp_op_free(struct Win32IocpOp *op);
 
 /**
- * @brief Soft-cancel all non-wake ops for socket (no CancelIoEx).
+ * @brief Soft-cancel all non-wake ops for socket and CancelIoEx.
+ * @details Matching completions still free the OVERLAPPED; do not free early.
  */
 void win32_iocp_cancel_socket_ops(GlobalContext *glb, SOCKET s);
 

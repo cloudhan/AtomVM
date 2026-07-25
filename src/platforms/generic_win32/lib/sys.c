@@ -120,6 +120,19 @@ bool win32_iocp_associate_socket(GlobalContext *glb, SOCKET s)
     return true;
 }
 
+void win32_iocp_forget_socket(GlobalContext *glb, SOCKET s)
+{
+    struct GenericWin32PlatformData *platform = glb->platform_data;
+    for (size_t i = 0; i < platform->iocp_sockets_count; i++) {
+        if (platform->iocp_sockets[i] == s) {
+            platform->iocp_sockets[i]
+                = platform->iocp_sockets[platform->iocp_sockets_count - 1];
+            platform->iocp_sockets_count--;
+            return;
+        }
+    }
+}
+
 struct Win32IocpOp *win32_iocp_op_alloc(enum Win32IocpOpKind kind)
 {
     struct Win32IocpOp *op = calloc(1, sizeof(*op));
@@ -151,11 +164,17 @@ void win32_iocp_cancel_socket_ops(GlobalContext *glb, SOCKET s)
 {
     struct GenericWin32PlatformData *platform = glb->platform_data;
     struct ListHead *item;
+    bool any = false;
     LIST_FOR_EACH (item, &platform->pending_ops) {
         struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
         if (op->kind != Win32IocpOpWake && op->socket == s && !op->cancelled) {
             op->cancelled = true;
+            any = true;
         }
+    }
+    /* Ask Winsock to complete in-flight ops; matching GQCS frees them. */
+    if (any) {
+        CancelIoEx((HANDLE) s, NULL);
     }
 }
 
@@ -476,10 +495,34 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
             return;
         }
 
-        /* Both planes: slice IOCP wait, then re-loop to sample poll. */
+        /*
+         * Both planes: slice IOCP wait. On progress, sample poll before return
+         * (dual-wait invariant — never leave poll readiness unobserved).
+         */
         DWORD slice = (remaining == INFINITE) ? 10 : (remaining > 10 ? 10 : remaining);
         if (win32_iocp_drain_one(glb, platform, slice)) {
             win32_iocp_drain_all_ready(glb, platform);
+            if (have_poll) {
+                int nready = WSAPoll(platform->poll_fds, (ULONG) poll_index, 0);
+                if (nready > 0) {
+                    if (select_poll_count > 0) {
+                        win32_poll_notify_selects(
+                            glb, platform->poll_fds, select_poll_count, nready);
+                    }
+                    if (listener_count > 0) {
+                        listeners = synclist_wrlock(&glb->listeners);
+                        for (size_t li = 0; li < listener_count; li++) {
+                            short re = platform->poll_fds[listener_base + li].revents;
+                            if (re & (POLLRDNORM | POLLHUP | POLLERR)) {
+                                listener_event_t ev = (listener_event_t)
+                                    platform->poll_fds[listener_base + li].fd;
+                                process_listener_handler(glb, ev, listeners, NULL, NULL);
+                            }
+                        }
+                        synclist_unlock(&glb->listeners);
+                    }
+                }
+            }
             return;
         }
         if (remaining != INFINITE) {
