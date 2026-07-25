@@ -89,11 +89,11 @@ typedef struct SocketDriverData
     bool binary;
     bool active;
     size_t buffer;
-    ActiveRecvListener *active_listener; /* UDP active still uses poll */
+    ActiveRecvListener *active_listener; /* legacy poll path (unused when IOCP active) */
     PassiveRecvListener *passive_listener; /* accept only for TCP */
     /* IOCP ops — never combine with EventListener on the same SOCKET. */
     struct Win32IocpOp *passive_op;
-    struct Win32IocpOp *active_op; /* TCP active continuous WSARecv */
+    struct Win32IocpOp *active_op; /* TCP/UDP active continuous recv */
 } SocketDriverData;
 
 // clang-format off
@@ -125,7 +125,15 @@ static EventListener *active_recv_callback(GlobalContext *glb, EventListener *li
 static EventListener *passive_recv_callback(GlobalContext *glb, EventListener *listener);
 static EventListener *active_recvfrom_callback(GlobalContext *glb, EventListener *listener);
 static EventListener *passive_recvfrom_callback(GlobalContext *glb, EventListener *listener);
-static bool arm_active_tcp_recv(Context *ctx);
+static bool arm_active_recv(Context *ctx, bool is_recvfrom);
+static inline bool arm_active_tcp_recv(Context *ctx)
+{
+    return arm_active_recv(ctx, false);
+}
+static inline bool arm_active_udp_recv(Context *ctx)
+{
+    return arm_active_recv(ctx, true);
+}
 static NativeHandlerResult socket_consume_mailbox(Context *ctx);
 
 static inline term create_socket_wrapper(term pid, const char *moniker_atom, const char *module_atom, Heap *heap, GlobalContext *global)
@@ -260,21 +268,16 @@ static term init_udp_socket(Context *ctx, SocketDriverData *socket_data, term pa
     term ret = do_bind(ctx, address, port);
     if (ret != OK_ATOM) {
         otp_socket_os_close(sockfd);
-    } else {
-        if (socket_data->active) {
-            ActiveRecvListener *listener = malloc(sizeof(ActiveRecvListener));
-            if (IS_NULL_PTR(listener)) {
-                fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-                AVM_ABORT();
-            }
-            listener->base.fd = socket_data->sockfd;
-            listener->base.handler = active_recvfrom_callback;
-            listener->buf_size = socket_data->buffer;
-            listener->process_id = ctx->process_id;
-            sys_register_listener(glb, &listener->base);
-            socket_data->active_listener = listener;
+        socket_data->sockfd = -1;
+    } else if (socket_data->active) {
+        /* Active UDP: IOCP completion plane (not EventListener/WSAPoll). */
+        if (!arm_active_udp_recv(ctx)) {
+            otp_socket_os_close(sockfd);
+            socket_data->sockfd = -1;
+            return port_create_error_tuple(ctx, ERROR_ATOM);
         }
     }
+    UNUSED(glb);
     return ret;
 }
 
@@ -712,10 +715,10 @@ term socket_driver_do_sendto(Context *ctx, term dest_address, term dest_port, te
 //
 
 /**
- * @brief Arm continuous overlapped WSARecv for active TCP (no EventListener).
- * @return true if op posted/tracked (or already pending).
+ * @brief Arm continuous overlapped recv for active TCP/UDP (no EventListener).
+ * @param is_recvfrom true → WSARecvFrom (UDP); false → WSARecv (TCP).
  */
-static bool arm_active_tcp_recv(Context *ctx)
+static bool arm_active_recv(Context *ctx, bool is_recvfrom)
 {
     GlobalContext *glb = ctx->global;
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
@@ -737,7 +740,8 @@ static bool arm_active_tcp_recv(Context *ctx)
     }
 
     size_t buf_size = socket_data->buffer ? socket_data->buffer : BUFSIZE;
-    struct Win32IocpOp *op = win32_iocp_op_alloc(Win32IocpOpDriverRecv);
+    enum Win32IocpOpKind kind = is_recvfrom ? Win32IocpOpDriverRecvFrom : Win32IocpOpDriverRecv;
+    struct Win32IocpOp *op = win32_iocp_op_alloc(kind);
     if (IS_NULL_PTR(op)) {
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
         AVM_ABORT();
@@ -758,13 +762,20 @@ static bool arm_active_tcp_recv(Context *ctx)
     op->ref_ticks = 0;
     op->req_length = 0;
     op->flags = 0;
+    op->addr_len = (int) sizeof(op->addr);
 
     WSABUF wsabuf;
     wsabuf.buf = op->buf;
     wsabuf.len = op->buf_len;
     DWORD flags = 0;
     DWORD transferred = 0;
-    int rc = WSARecv(s, &wsabuf, 1, &transferred, &flags, &op->overlapped, NULL);
+    int rc;
+    if (is_recvfrom) {
+        rc = WSARecvFrom(s, &wsabuf, 1, &transferred, &flags, (struct sockaddr *) &op->addr,
+            &op->addr_len, &op->overlapped, NULL);
+    } else {
+        rc = WSARecv(s, &wsabuf, 1, &transferred, &flags, &op->overlapped, NULL);
+    }
     if (rc == SOCKET_ERROR) {
         int wsa = WSAGetLastError();
         if (wsa != WSA_IO_PENDING) {
@@ -1532,10 +1543,6 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
         }
 
         bool closed = !ok || transferred == 0;
-        if (!ok) {
-            closed = true; /* any completion error ends the stream for active */
-        }
-
         if (closed) {
             active_tcp_send_closed(glb, ctx, socket_data);
             globalcontext_get_process_unlock(glb, ctx);
@@ -1570,11 +1577,70 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
 
         win32_iocp_op_free(op);
 
-        /* Re-arm another overlapped recv while still active and open. */
         if (socket_data->active && socket_data->sockfd >= 0) {
             if (!arm_active_tcp_recv(ctx)) {
                 active_tcp_send_closed(glb, ctx, socket_data);
             }
+        }
+        globalcontext_get_process_unlock(glb, ctx);
+        return;
+    }
+
+    /* -------- Active UDP: {udp,...} + re-arm (never auto-close) -------- */
+    if (is_active && is_recvfrom) {
+        if (ctx == NULL || socket_data == NULL) {
+            win32_iocp_op_free(op);
+            return;
+        }
+
+        if (!ok) {
+            /* Match L2a: deliver {udp, Socket, {error,...}} and keep listening. */
+            BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(3) + TUPLE_SIZE(3) + TUPLE_SIZE(2) + TUPLE_SIZE(2), heap);
+            term pid = socket_data->controlling_process;
+            term socket_pid = term_port_from_local_process_id(ctx->process_id);
+            term socket_wrapper = create_udp_socket_wrapper(socket_pid, &heap, glb);
+            WSASetLastError(wsa_err ? wsa_err : (int) GetLastError());
+            win32_sock_error();
+            term msgs[3] = { UDP_ATOM, socket_wrapper,
+                port_heap_create_sys_error_tuple(&heap, RECVFROM_ATOM, errno) };
+            term msg = port_heap_create_tuple_n(&heap, 3, msgs);
+            port_send_message_nolock(glb, pid, msg);
+            END_WITH_STACK_HEAP(heap, glb);
+        } else {
+            TRACE("socket_driver_iocp_complete: active UDP %lu bytes\n", (unsigned long) transferred);
+            bool binary = socket_data->binary;
+            int ensure_packet_avail;
+            if (binary) {
+                ensure_packet_avail = term_binary_heap_size(transferred);
+            } else {
+                ensure_packet_avail = (int) transferred * 2;
+            }
+            Heap heap;
+            size_t requested_size
+                = TUPLE_SIZE(5) + TUPLE_SIZE(3) + TUPLE_SIZE(4) + (size_t) ensure_packet_avail;
+            if (UNLIKELY(memory_init_heap(&heap, requested_size) != MEMORY_GC_OK)) {
+                fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+                AVM_ABORT();
+            }
+            term pid = socket_data->controlling_process;
+            struct sockaddr_in *sin = (struct sockaddr_in *) &op->addr;
+            term addr = socket_heap_tuple_from_addr(&heap, htonl(sin->sin_addr.s_addr));
+            term port = term_from_int28(htons(sin->sin_port));
+            term packet = socket_create_packet_term(
+                op->buf, (ssize_t) transferred, binary ? 1 : 0, &heap, glb);
+            term socket_pid = term_port_from_local_process_id(ctx->process_id);
+            term socket_wrapper = create_udp_socket_wrapper(socket_pid, &heap, glb);
+            term msgs[5] = { UDP_ATOM, socket_wrapper, addr, port, packet };
+            term msg = port_heap_create_tuple_n(&heap, 5, msgs);
+            port_send_message_nolock(glb, pid, msg);
+            memory_destroy_heap(&heap, glb);
+        }
+
+        win32_iocp_op_free(op);
+
+        /* Always re-arm while active; UDP has no connection to tear down. */
+        if (socket_data->active && socket_data->sockfd >= 0) {
+            (void) arm_active_udp_recv(ctx);
         }
         globalcontext_get_process_unlock(glb, ctx);
         return;
