@@ -33,6 +33,7 @@
 #if ATOMVM_HAS_MBEDTLS
 #include "memory.h"
 #include "otp_crypto.h"
+#include "otp_ssl.h"
 #endif
 #include "otp_net.h"
 #include "otp_socket.h"
@@ -106,6 +107,12 @@ const struct Nif *platform_nifs_get_nif(const char *nifname)
 #if ATOMVM_HAS_MBEDTLS
     {
         const struct Nif *nif = otp_crypto_nif_get_nif(nifname);
+        if (nif) {
+            return nif;
+        }
+    }
+    {
+        const struct Nif *nif = otp_ssl_nif_get_nif(nifname);
         if (nif) {
             return nif;
         }
