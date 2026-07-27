@@ -53,8 +53,8 @@ extern "C" {
  * - IOCP hub: wait / wake / driver completions (GetQueuedCompletionStatus).
  * - Readiness plane: enif_select / otp_socket via WSAPoll only.
  *   NIF sockets are NEVER CreateIoCompletionPort-associated.
- * - Completion plane (L2b): socket_driver posts real WSARecv/WSARecvFrom/AcceptEx
- *   with buffers. NIF readiness stays on WSAPoll.
+ * - Completion plane (L2b): socket_driver posts real WSARecv/WSARecvFrom/AcceptEx/
+ *   ConnectEx with buffers. NIF readiness stays on WSAPoll.
  * - One SOCKET, one plane.
  */
 
@@ -79,6 +79,7 @@ enum Win32IocpOpKind
     Win32IocpOpDriverRecv = 2, /* TCP WSARecv completion */
     Win32IocpOpDriverRecvFrom = 3, /* UDP WSARecvFrom completion */
     Win32IocpOpDriverAccept = 4, /* TCP AcceptEx completion */
+    Win32IocpOpDriverConnect = 5, /* TCP ConnectEx completion */
 };
 
 /**

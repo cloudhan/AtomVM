@@ -80,7 +80,7 @@ static bool event_listener_is_event(EventListener *listener, listener_event_t ev
 
 /*
  * Event loop:
- * - IOCP hub: wait, wake, driver WSARecv/WSARecvFrom/AcceptEx completions.
+ * - IOCP hub: wait, wake, driver WSARecv/WSARecvFrom/AcceptEx/ConnectEx completions.
  * - Readiness: WSAPoll for enif_select (NIF) only.
  * NIF sockets are never CreateIoCompletionPort-associated.
  */
@@ -211,6 +211,7 @@ static bool win32_iocp_drain_one(GlobalContext *glb, struct GenericWin32Platform
         case Win32IocpOpDriverRecv:
         case Win32IocpOpDriverRecvFrom:
         case Win32IocpOpDriverAccept:
+        case Win32IocpOpDriverConnect:
             if (op->cancelled || (!ok && GetLastError() == ERROR_OPERATION_ABORTED)) {
                 win32_iocp_op_free(op);
             } else {

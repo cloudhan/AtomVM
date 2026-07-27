@@ -256,34 +256,121 @@ static term init_udp_socket(Context *ctx, SocketDriverData *socket_data, term pa
     return ret;
 }
 
-static term do_connect(SocketDriverData *socket_data, Context *ctx, term address, term port)
+/**
+ * @brief Load ConnectEx once (thread-safe under single scheduler / Interlocked).
+ */
+static LPFN_CONNECTEX win32_get_connectex(SOCKET s)
 {
-    // TODO handle IP addresses
-    if (!term_is_list(address)) {
-        return port_create_error_tuple(ctx, BADARG_ATOM);
+    static volatile LONG state = 0; /* 0=init, 1=loading, 2=ready */
+    static LPFN_CONNECTEX fn = NULL;
+
+    LONG st = InterlockedCompareExchange(&state, 1, 0);
+    if (st == 2) {
+        return fn;
     }
+    if (st == 1) {
+        while (InterlockedCompareExchange(&state, 2, 2) != 2) {
+            SwitchToThread();
+        }
+        return fn;
+    }
+
+    GUID guid = WSAID_CONNECTEX;
+    DWORD bytes = 0;
+    LPFN_CONNECTEX loaded = NULL;
+    if (WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid), &loaded,
+            sizeof(loaded), &bytes, NULL, NULL)
+        == SOCKET_ERROR) {
+        loaded = NULL;
+    }
+    fn = loaded;
+    InterlockedExchange(&state, 2);
+    return fn;
+}
+
+/**
+ * @brief Start TCP ConnectEx on IOCP. On success, reply is deferred to completion.
+ * @return true if connect is in flight (caller must not port_send_reply);
+ *         false if an error reply was already sent.
+ */
+static bool start_client_tcp_connect(Context *ctx, term pid, term ref, term params)
+{
+    GlobalContext *glb = ctx->global;
+    SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
+
+    term address = interop_proplist_get_value(params, ADDRESS_ATOM);
+    term port = interop_proplist_get_value(params, PORT_ATOM);
+    if (!term_is_list(address) || !term_is_integer(port)) {
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, BADARG_ATOM));
+        return false;
+    }
+
+    int sockfd = win32_sock_open(AF_INET, SOCK_STREAM, 0);
+    if (sockfd == -1) {
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_sys_error_tuple(ctx, SOCKET_ATOM, errno));
+        return false;
+    }
+    SOCKET s = (SOCKET) (uintptr_t) sockfd;
+
+    /* ConnectEx requires a bound socket. */
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = 0;
+    if (bind(s, (struct sockaddr *) &local, sizeof(local)) == SOCKET_ERROR) {
+        win32_sock_error();
+        otp_socket_os_close(sockfd);
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_sys_error_tuple(ctx, BIND_ATOM, errno));
+        return false;
+    }
+
+    LPFN_CONNECTEX ConnectExFn = win32_get_connectex(s);
+    if (ConnectExFn == NULL) {
+        otp_socket_os_close(sockfd);
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, ERROR_ATOM));
+        return false;
+    }
+
+    if (!win32_iocp_associate_socket(glb, s)) {
+        otp_socket_os_close(sockfd);
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, ERROR_ATOM));
+        return false;
+    }
+
+    int ok_str;
+    char *addr_str = interop_term_to_string(address, &ok_str);
+    if (!ok_str) {
+        otp_socket_os_close(sockfd);
+        win32_iocp_forget_socket(glb, s);
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, BADARG_ATOM));
+        return false;
+    }
+    char port_str[32];
+    snprintf(port_str, 32, "%u", (unsigned short) term_to_int(port));
+    TRACE("socket_driver:start_connect: resolving %s:%s fd=%i\n", addr_str, port_str, sockfd);
+
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
 
-    int ok;
-    char *addr_str = interop_term_to_string(address, &ok);
-    if (!ok) {
-        return port_create_error_tuple(ctx, BADARG_ATOM);
-    }
-    char port_str[32];
-    snprintf(port_str, 32, "%u", (unsigned short) term_to_int(port));
-    TRACE("socket_driver:do_connect: resolving to %s:%s over socket fd %i\n", addr_str, port_str, term_to_int32(socket_data->sockfd));
-
-    struct addrinfo *server_info;
+    struct addrinfo *server_info = NULL;
     int status = getaddrinfo(addr_str, port_str, &hints, &server_info);
-
     free(addr_str);
-
     if (status != 0) {
-        return port_create_sys_error_tuple(ctx, GETADDRINFO_ATOM, status);
+        otp_socket_os_close(sockfd);
+        win32_iocp_forget_socket(glb, s);
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_sys_error_tuple(ctx, GETADDRINFO_ATOM, status));
+        return false;
     }
 
     struct sockaddr *addr = NULL;
@@ -294,47 +381,53 @@ static term do_connect(SocketDriverData *socket_data, Context *ctx, term address
         break;
     }
     if (IS_NULL_PTR(addr)) {
-        return port_create_error_tuple(ctx, NO_SUCH_HOST_ATOM);
-    }
-
-    status = connect((SOCKET) (uintptr_t) socket_data->sockfd, addr, (int) addr_len);
-
-    freeaddrinfo(server_info);
-
-    if (status == SOCKET_ERROR) {
-        win32_sock_error();
-        return port_create_sys_error_tuple(ctx, CONNECT_ATOM, errno);
-    } else {
-        TRACE("socket_driver|do_connect: connected.\n");
-        return OK_ATOM;
-    }
-}
-
-static term init_client_tcp_socket(Context *ctx, SocketDriverData *socket_data, term params)
-{
-    GlobalContext *glb = ctx->global;
-
-    int sockfd = win32_sock_open(AF_INET, SOCK_STREAM, 0);
-    if (sockfd == -1) {
-        return port_create_sys_error_tuple(ctx, SOCKET_ATOM, errno);
-    }
-    socket_data->sockfd = sockfd;
-    term address = interop_proplist_get_value(params, ADDRESS_ATOM);
-    term port = interop_proplist_get_value(params, PORT_ATOM);
-    term ret = do_connect(socket_data, ctx, address, port);
-    if (ret != OK_ATOM) {
+        freeaddrinfo(server_info);
         otp_socket_os_close(sockfd);
-        socket_data->sockfd = -1;
-    } else if (socket_data->active) {
-        /* Active TCP: IOCP completion plane (not EventListener/WSAPoll). */
-        if (!arm_active_tcp_recv(ctx)) {
+        win32_iocp_forget_socket(glb, s);
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, NO_SUCH_HOST_ATOM));
+        return false;
+    }
+
+    struct Win32IocpOp *op = win32_iocp_op_alloc(Win32IocpOpDriverConnect);
+    if (IS_NULL_PTR(op)) {
+        freeaddrinfo(server_info);
+        otp_socket_os_close(sockfd);
+        win32_iocp_forget_socket(glb, s);
+        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+        AVM_ABORT();
+    }
+    op->process_id = ctx->process_id;
+    op->socket = s;
+    op->active = socket_data->active;
+    op->binary = socket_data->binary;
+    op->buffer_pref = socket_data->buffer;
+    op->reply_pid = term_to_local_process_id(pid);
+    op->ref_ticks = term_to_ref_ticks(ref);
+    op->req_length = 0;
+    op->flags = 0;
+
+    socket_data->sockfd = sockfd;
+
+    BOOL cex_ok = ConnectExFn(s, addr, (int) addr_len, NULL, 0, NULL, &op->overlapped);
+    freeaddrinfo(server_info);
+    if (!cex_ok) {
+        int wsa = WSAGetLastError();
+        if (wsa != WSA_IO_PENDING && wsa != ERROR_IO_PENDING) {
+            win32_sock_error();
+            win32_iocp_op_free(op);
             otp_socket_os_close(sockfd);
+            win32_iocp_forget_socket(glb, s);
             socket_data->sockfd = -1;
-            return port_create_error_tuple(ctx, ERROR_ATOM);
+            port_ensure_available(ctx, 12);
+            port_send_reply(ctx, pid, ref, port_create_sys_error_tuple(ctx, CONNECT_ATOM, errno));
+            return false;
         }
     }
-    UNUSED(glb);
-    return ret;
+    win32_iocp_op_track(glb, op);
+    socket_data->passive_op = op; /* exclusive with recv/accept wait */
+    TRACE("socket_driver|start_connect: ConnectEx posted fd=%i\n", sockfd);
+    return true;
 }
 
 static term do_listen(SocketDriverData *socket_data, Context *ctx, term params)
@@ -400,7 +493,11 @@ static Context *create_accepting_socket(GlobalContext *glb, SocketDriverData *ne
     return new_ctx;
 }
 
-term socket_driver_do_init(Context *ctx, term params)
+/**
+ * @brief Parse common socket open options into SocketDriverData.
+ * @return OK_ATOM or an error tuple (caller sends reply).
+ */
+static term socket_driver_parse_common_params(Context *ctx, term params)
 {
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
     if (!term_is_list(params)) {
@@ -411,25 +508,20 @@ term socket_driver_do_init(Context *ctx, term params)
         return port_create_error_tuple(ctx, BADARG_ATOM);
     }
     socket_data->proto = proto;
-    //
-    // get the controlling process
-    //
-    term controlling_process = interop_proplist_get_value_default(params, CONTROLLING_PROCESS_ATOM, term_invalid_term());
+
+    term controlling_process
+        = interop_proplist_get_value_default(params, CONTROLLING_PROCESS_ATOM, term_invalid_term());
     if (!(term_is_invalid_term(controlling_process) || term_is_pid(controlling_process))) {
         return port_create_error_tuple(ctx, BADARG_ATOM);
     }
     socket_data->controlling_process = controlling_process;
-    //
-    // get the binary flag
-    //
+
     term binary = interop_proplist_get_value_default(params, BINARY_ATOM, FALSE_ATOM);
     if (!(binary == TRUE_ATOM || binary == FALSE_ATOM)) {
         return port_create_error_tuple(ctx, BADARG_ATOM);
     }
     socket_data->binary = binary == TRUE_ATOM;
-    //
-    // get the buffer size
-    //
+
     term buffer = interop_proplist_get_value_default(params, BUFFER_ATOM, term_from_int(BUFSIZE));
     if (!term_is_integer(buffer)) {
         return port_create_error_tuple(ctx, BADARG_ATOM);
@@ -441,35 +533,38 @@ term socket_driver_do_init(Context *ctx, term params)
     }
 #endif
     socket_data->buffer = (size_t) buffer_val;
-    //
-    // get the active flag
-    //
+
     term active = interop_proplist_get_value_default(params, ACTIVE_ATOM, FALSE_ATOM);
     if (!(active == TRUE_ATOM || active == FALSE_ATOM)) {
         return port_create_error_tuple(ctx, BADARG_ATOM);
     }
     socket_data->active = active == TRUE_ATOM;
-    //
-    // initialize based on specified protocol and action
-    //
+    return OK_ATOM;
+}
+
+term socket_driver_do_init(Context *ctx, term params)
+{
+    SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
+    term common = socket_driver_parse_common_params(ctx, params);
+    if (common != OK_ATOM) {
+        return common;
+    }
+    term proto = socket_data->proto;
     if (proto == UDP_ATOM) {
-        term ret = init_udp_socket(ctx, socket_data, params);
-        return ret;
+        return init_udp_socket(ctx, socket_data, params);
     } else if (proto == TCP_ATOM) {
         term connect = interop_proplist_get_value_default(params, CONNECT_ATOM, FALSE_ATOM);
         if (connect == TRUE_ATOM) {
-            return init_client_tcp_socket(ctx, socket_data, params);
-        } else {
-            term listen = interop_proplist_get_value_default(params, LISTEN_ATOM, FALSE_ATOM);
-            if (listen == TRUE_ATOM) {
-                return init_server_tcp_socket(ctx, socket_data, params);
-            } else {
-                return port_create_error_tuple(ctx, BADARG_ATOM);
-            }
+            /* Client TCP uses ConnectEx via start_client_tcp_connect. */
+            return port_create_error_tuple(ctx, BADARG_ATOM);
         }
-    } else {
+        term listen = interop_proplist_get_value_default(params, LISTEN_ATOM, FALSE_ATOM);
+        if (listen == TRUE_ATOM) {
+            return init_server_tcp_socket(ctx, socket_data, params);
+        }
         return port_create_error_tuple(ctx, BADARG_ATOM);
     }
+    return port_create_error_tuple(ctx, BADARG_ATOM);
 }
 
 void socket_driver_do_close(Context *ctx)
@@ -1010,12 +1105,19 @@ static NativeHandlerResult socket_consume_mailbox(Context *ctx)
     if (cmd_name == globalcontext_make_atom(glb, init_a)) {
         TRACE("init\n");
         term params = term_get_tuple_element(cmd, 1);
-        term reply = socket_driver_do_init(ctx, params);
-        port_send_reply(ctx, pid, ref, reply);
-        if (reply != OK_ATOM) {
-            // TODO handle shutdown
-            // socket_driver_delete_data(ctx->platform_data);
-            // context_destroy(ctx);
+        term proto = interop_proplist_get_value(params, PROTO_ATOM);
+        term connect = interop_proplist_get_value_default(params, CONNECT_ATOM, FALSE_ATOM);
+        if (proto == TCP_ATOM && connect == TRUE_ATOM) {
+            term common = socket_driver_parse_common_params(ctx, params);
+            if (common != OK_ATOM) {
+                port_send_reply(ctx, pid, ref, common);
+            } else {
+                /* Reply deferred until ConnectEx completes (or immediate error). */
+                (void) start_client_tcp_connect(ctx, pid, ref, params);
+            }
+        } else {
+            term reply = socket_driver_do_init(ctx, params);
+            port_send_reply(ctx, pid, ref, reply);
         }
     } else if (cmd_name == globalcontext_make_atom(glb, sendto_a)) {
         TRACE("sendto\n");
@@ -1128,13 +1230,14 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
     }
 
     if (op->kind != Win32IocpOpDriverRecv && op->kind != Win32IocpOpDriverRecvFrom
-        && op->kind != Win32IocpOpDriverAccept) {
+        && op->kind != Win32IocpOpDriverAccept && op->kind != Win32IocpOpDriverConnect) {
         win32_iocp_op_free(op);
         return;
     }
 
     bool is_recvfrom = (op->kind == Win32IocpOpDriverRecvFrom);
     bool is_accept = (op->kind == Win32IocpOpDriverAccept);
+    bool is_connect = (op->kind == Win32IocpOpDriverConnect);
     bool is_active = op->active;
     term syscall_atom = is_recvfrom ? RECVFROM_ATOM : RECV_ATOM;
 
@@ -1150,6 +1253,91 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
                 socket_data->active_op = NULL;
             }
         }
+    }
+
+    /* -------- ConnectEx: ok | {error, Reason} -------- */
+    if (is_connect) {
+        term reply_pid = term_from_local_process_id((uint32_t) op->reply_pid);
+        uint64_t ref_ticks = op->ref_ticks;
+        bool want_active = op->active;
+        SOCKET s = op->socket;
+        win32_iocp_op_free(op);
+
+        if (ctx == NULL || socket_data == NULL) {
+            closesocket(s);
+            return;
+        }
+
+        if (!ok) {
+            WSASetLastError(wsa_err ? wsa_err : (int) GetLastError());
+            win32_sock_error();
+            BEGIN_WITH_STACK_HEAP(12, heap);
+            term ref = term_from_ref_ticks(ref_ticks, &heap);
+            term reply = port_heap_create_reply(
+                &heap, ref, port_heap_create_sys_error_tuple(&heap, CONNECT_ATOM, errno));
+            port_send_message_nolock(glb, reply_pid, reply);
+            END_WITH_STACK_HEAP(heap, glb);
+            otp_socket_os_close(socket_data->sockfd);
+            win32_iocp_forget_socket(glb, s);
+            socket_data->sockfd = -1;
+            globalcontext_get_process_unlock(glb, ctx);
+            return;
+        }
+
+        /* Required after ConnectEx so shutdown/getsockname work. */
+        if (setsockopt(s, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0) == SOCKET_ERROR) {
+            win32_sock_error();
+            BEGIN_WITH_STACK_HEAP(12, heap);
+            term ref = term_from_ref_ticks(ref_ticks, &heap);
+            term reply = port_heap_create_reply(
+                &heap, ref, port_heap_create_sys_error_tuple(&heap, CONNECT_ATOM, errno));
+            port_send_message_nolock(glb, reply_pid, reply);
+            END_WITH_STACK_HEAP(heap, glb);
+            otp_socket_os_close(socket_data->sockfd);
+            win32_iocp_forget_socket(glb, s);
+            socket_data->sockfd = -1;
+            globalcontext_get_process_unlock(glb, ctx);
+            return;
+        }
+
+        if (otp_socket_os_set_nonblock(socket_data->sockfd) == -1) {
+            BEGIN_WITH_STACK_HEAP(12, heap);
+            term ref = term_from_ref_ticks(ref_ticks, &heap);
+            term reply = port_heap_create_reply(
+                &heap, ref, port_heap_create_sys_error_tuple(&heap, FCNTL_ATOM, errno));
+            port_send_message_nolock(glb, reply_pid, reply);
+            END_WITH_STACK_HEAP(heap, glb);
+            otp_socket_os_close(socket_data->sockfd);
+            win32_iocp_forget_socket(glb, s);
+            socket_data->sockfd = -1;
+            globalcontext_get_process_unlock(glb, ctx);
+            return;
+        }
+
+        if (want_active) {
+            if (!arm_active_tcp_recv(ctx)) {
+                BEGIN_WITH_STACK_HEAP(12, heap);
+                term ref = term_from_ref_ticks(ref_ticks, &heap);
+                term reply = port_heap_create_reply(
+                    &heap, ref, port_heap_create_error_tuple(&heap, ERROR_ATOM));
+                port_send_message_nolock(glb, reply_pid, reply);
+                END_WITH_STACK_HEAP(heap, glb);
+                otp_socket_os_close(socket_data->sockfd);
+                win32_iocp_forget_socket(glb, s);
+                socket_data->sockfd = -1;
+                globalcontext_get_process_unlock(glb, ctx);
+                return;
+            }
+        }
+
+        TRACE("socket_driver_iocp_complete: ConnectEx ok fd=%i\n", socket_data->sockfd);
+        BEGIN_WITH_STACK_HEAP(12, heap);
+        term ref = term_from_ref_ticks(ref_ticks, &heap);
+        term reply = port_heap_create_reply(&heap, ref, OK_ATOM);
+        port_send_message_nolock(glb, reply_pid, reply);
+        END_WITH_STACK_HEAP(heap, glb);
+        globalcontext_get_process_unlock(glb, ctx);
+        return;
     }
 
     /* -------- AcceptEx: {ok, SocketPort} -------- */
