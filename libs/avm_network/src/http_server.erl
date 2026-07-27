@@ -23,7 +23,7 @@
 -export([start_server/2, reply/3, reply/4, parse_query_string/1]).
 
 start_server(Port, Router) ->
-    %% binary: socket NIF backends deliver binaries; parse_http accepts both.
+    %% binary: both inet driver and socket NIF may deliver binaries; parse_http accepts both.
     %% active+reuseaddr: match typical OTP http listen defaults.
     case gen_tcp:listen(Port, [binary, {active, true}, {reuseaddr, true}]) of
         {ok, ListenSocket} ->
@@ -170,7 +170,7 @@ split([$/ | T], TokenAcc, Acc) ->
 split([H | T], TokenAcc, Acc) ->
     split(T, [H | TokenAcc], Acc).
 
-%% Accept binaries from gen_tcp (common with the socket NIF backend).
+%% Accept binaries from gen_tcp (inet driver or socket NIF).
 parse_http(Bin, StateAndData) when is_binary(Bin) ->
     parse_http(binary_to_list(Bin), StateAndData);
 parse_http([], {waiting_body, [], Data}) ->

@@ -143,7 +143,7 @@ test_listen_connect_parameters() ->
         true ->
             ok = test_listen_connect_parameters(inet, inet);
         false ->
-            %% Windows host: no socket_driver port; gen_tcp defaults to socket NIF backend.
+            %% Platform without socket_driver; only the socket NIF path is available.
             ok
     end,
     ok.

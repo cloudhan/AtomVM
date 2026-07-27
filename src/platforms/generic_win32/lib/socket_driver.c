@@ -904,6 +904,13 @@ static void arm_passive_iocp_recv(
         return;
     }
 
+    if (socket_data->sockfd < 0) {
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref,
+            port_create_error_tuple(ctx, globalcontext_make_atom(glb, closed_a)));
+        return;
+    }
+
     SOCKET s = (SOCKET) (uintptr_t) socket_data->sockfd;
     if (!win32_iocp_associate_socket(glb, s)) {
         port_ensure_available(ctx, 12);
@@ -958,11 +965,25 @@ static void arm_passive_iocp_recv(
     if (rc == SOCKET_ERROR) {
         int wsa = WSAGetLastError();
         if (wsa != WSA_IO_PENDING) {
+            /*
+             * Immediate failure: no IOCP completion is queued. Free op here.
+             * Peer close/reset on TCP must surface as {error, closed} (OTP-like);
+             * http clients (ahttp_client) loop on recv until closed.
+             */
             win32_sock_error();
             win32_iocp_op_free(op);
-            port_ensure_available(ctx, 12);
-            term syscall = is_recvfrom ? RECVFROM_ATOM : RECV_ATOM;
-            port_send_reply(ctx, pid, ref, port_create_sys_error_tuple(ctx, syscall, errno));
+            port_ensure_available(ctx, 16);
+            if (!is_recvfrom
+                && (wsa == WSAECONNRESET || wsa == WSAECONNABORTED || wsa == WSAEDISCON
+                    || wsa == WSAENOTCONN || wsa == WSAESHUTDOWN || wsa == WSAENOTSOCK
+                    || wsa == WSAECONNREFUSED || wsa == ERROR_NETNAME_DELETED
+                    || wsa == ERROR_CONNECTION_ABORTED)) {
+                port_send_reply(ctx, pid, ref,
+                    port_create_error_tuple(ctx, globalcontext_make_atom(glb, closed_a)));
+            } else {
+                term syscall = is_recvfrom ? RECVFROM_ATOM : RECV_ATOM;
+                port_send_reply(ctx, pid, ref, port_create_sys_error_tuple(ctx, syscall, errno));
+            }
             return;
         }
     }
@@ -1325,7 +1346,6 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
             wsa_err = (int) GetLastError();
         }
     }
-
     if (op->cancelled || wsa_err == WSA_OPERATION_ABORTED || wsa_err == ERROR_OPERATION_ABORTED) {
         win32_iocp_op_free(op);
         return;

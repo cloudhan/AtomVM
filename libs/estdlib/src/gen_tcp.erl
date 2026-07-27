@@ -250,19 +250,9 @@ get_inet_backend_module(Options) ->
     end.
 
 %% @private
-%% Prefer the socket NIF on Windows for broadest app compatibility (e.g. http_server
-%% active-mode edge cases under the port driver still need work). Explicit
-%% `{inet_backend, inet}` selects the Winsock socket_driver path. Unix defaults to inet.
+%% Default to the inet port driver (socket_driver) on all AtomVM platforms that
+%% provide it, including Windows (IOCP completion path). Explicit
+%% `{inet_backend, socket}` selects the otp_socket NIF backend.
 default_inet_backend_module() ->
-    case erlang:system_info(machine) of
-        "ATOM" ->
-            case catch atomvm:platform() of
-                generic_win32 ->
-                    gen_tcp_socket;
-                _ ->
-                    gen_tcp_inet
-            end;
-        _ ->
-            gen_tcp_inet
-    end.
+    gen_tcp_inet.
 

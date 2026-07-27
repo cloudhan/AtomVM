@@ -192,18 +192,8 @@ get_inet_backend_module(Options) ->
     end.
 
 %% @private
-%% Prefer the socket NIF on Windows (parity with gen_tcp). Use `{inet_backend, inet}`
-%% for the socket_driver path. Unix defaults to inet.
+%% Default to the inet port driver on all platforms that provide it (including
+%% Windows). Use `{inet_backend, socket}` for the otp_socket NIF path.
 default_inet_backend_module() ->
-    case erlang:system_info(machine) of
-        "ATOM" ->
-            case catch atomvm:platform() of
-                generic_win32 ->
-                    gen_udp_socket;
-                _ ->
-                    gen_udp_inet
-            end;
-        _ ->
-            gen_udp_inet
-    end.
+    gen_udp_inet.
 
