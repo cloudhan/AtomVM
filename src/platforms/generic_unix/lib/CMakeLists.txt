@@ -36,6 +36,7 @@ set(SOURCE_FILES
     mapped_file.c
     platform_defaultatoms.c
     platform_nifs.c
+    platform_process.c
     smp.c
     socket_driver.c
     sys.c
@@ -68,6 +69,8 @@ include(DefineIfExists)
 define_if_function_exists(libAtomVM${PLATFORM_LIB_SUFFIX} signal "signal.h" PRIVATE HAVE_SIGNAL)
 define_if_function_exists(libAtomVM${PLATFORM_LIB_SUFFIX} getservbyname "netdb.h" PRIVATE HAVE_SERVBYNAME)
 define_if_function_exists(libAtomVM${PLATFORM_LIB_SUFFIX} gethostname "unistd.h" PRIVATE HAVE_GETHOSTNAME)
+define_if_function_exists(libAtomVM${PLATFORM_LIB_SUFFIX} closefrom "unistd.h" PRIVATE HAVE_CLOSEFROM)
+define_if_symbol_exists(libAtomVM${PLATFORM_LIB_SUFFIX} POSIX_SPAWN_CLOEXEC_DEFAULT "spawn.h" PRIVATE HAVE_POSIX_SPAWN_CLOEXEC_DEFAULT)
 
 target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC libAtomVM)
 include_directories(${CMAKE_SOURCE_DIR}/src/platforms/generic_unix/lib)
