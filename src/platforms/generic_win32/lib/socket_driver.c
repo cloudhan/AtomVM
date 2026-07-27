@@ -289,8 +289,47 @@ static LPFN_CONNECTEX win32_get_connectex(SOCKET s)
 }
 
 /**
- * @brief Start TCP ConnectEx on IOCP. On success, reply is deferred to completion.
- * @return true if connect is in flight (caller must not port_send_reply);
+ * @brief Worker: getaddrinfo off the scheduler; post Win32IocpOpDriverDns to IOCP.
+ * @details Does not free @p op. Soft-cancel is observed when the completion is drained.
+ */
+static DWORD WINAPI win32_dns_resolve_worker(LPVOID param)
+{
+    struct Win32IocpOp *op = (struct Win32IocpOp *) param;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    struct addrinfo *server_info = NULL;
+    int status = getaddrinfo(op->buf, op->dns_service, &hints, &server_info);
+    op->dns_status = status;
+    op->addr_len = 0;
+    if (status == 0 && server_info != NULL) {
+        size_t alen = server_info->ai_addrlen;
+        if (alen > sizeof(op->addr)) {
+            alen = sizeof(op->addr);
+        }
+        memcpy(&op->addr, server_info->ai_addr, alen);
+        op->addr_len = (int) alen;
+    }
+    if (server_info != NULL) {
+        freeaddrinfo(server_info);
+    }
+
+    GlobalContext *glb = op->dns_glb;
+    struct GenericWin32PlatformData *platform = glb->platform_data;
+    /* Custom completion packet; OVERLAPPED was never used for real I/O yet. */
+    if (!PostQueuedCompletionStatus(platform->iocp, 0, 0, &op->overlapped)) {
+        /* Last resort: still try to wake the hub so the op is not lost forever. */
+        TRACE("socket_driver: DNS PQCS failed err=%lu\n", (unsigned long) GetLastError());
+    }
+    return 0;
+}
+
+/**
+ * @brief Start async DNS then ConnectEx. On success, reply is deferred.
+ * @return true if DNS/connect is in flight (caller must not port_send_reply);
  *         false if an error reply was already sent.
  */
 static bool start_client_tcp_connect(Context *ctx, term pid, term ref, term params)
@@ -314,7 +353,7 @@ static bool start_client_tcp_connect(Context *ctx, term pid, term ref, term para
     }
     SOCKET s = (SOCKET) (uintptr_t) sockfd;
 
-    /* ConnectEx requires a bound socket. */
+    /* ConnectEx requires a bound socket (prepared before DNS completes). */
     struct sockaddr_in local;
     memset(&local, 0, sizeof(local));
     local.sin_family = AF_INET;
@@ -328,8 +367,7 @@ static bool start_client_tcp_connect(Context *ctx, term pid, term ref, term para
         return false;
     }
 
-    LPFN_CONNECTEX ConnectExFn = win32_get_connectex(s);
-    if (ConnectExFn == NULL) {
+    if (win32_get_connectex(s) == NULL) {
         otp_socket_os_close(sockfd);
         port_ensure_available(ctx, 12);
         port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, ERROR_ATOM));
@@ -352,51 +390,20 @@ static bool start_client_tcp_connect(Context *ctx, term pid, term ref, term para
         port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, BADARG_ATOM));
         return false;
     }
-    char port_str[32];
-    snprintf(port_str, 32, "%u", (unsigned short) term_to_int(port));
-    TRACE("socket_driver:start_connect: resolving %s:%s fd=%i\n", addr_str, port_str, sockfd);
 
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-
-    struct addrinfo *server_info = NULL;
-    int status = getaddrinfo(addr_str, port_str, &hints, &server_info);
-    free(addr_str);
-    if (status != 0) {
-        otp_socket_os_close(sockfd);
-        win32_iocp_forget_socket(glb, s);
-        port_ensure_available(ctx, 12);
-        port_send_reply(ctx, pid, ref, port_create_sys_error_tuple(ctx, GETADDRINFO_ATOM, status));
-        return false;
-    }
-
-    struct sockaddr *addr = NULL;
-    size_t addr_len = 0;
-    for (struct addrinfo *p = server_info; p != NULL; p = p->ai_next) {
-        addr = p->ai_addr;
-        addr_len = p->ai_addrlen;
-        break;
-    }
-    if (IS_NULL_PTR(addr)) {
-        freeaddrinfo(server_info);
-        otp_socket_os_close(sockfd);
-        win32_iocp_forget_socket(glb, s);
-        port_ensure_available(ctx, 12);
-        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, NO_SUCH_HOST_ATOM));
-        return false;
-    }
-
-    struct Win32IocpOp *op = win32_iocp_op_alloc(Win32IocpOpDriverConnect);
+    struct Win32IocpOp *op = win32_iocp_op_alloc(Win32IocpOpDriverDns);
     if (IS_NULL_PTR(op)) {
-        freeaddrinfo(server_info);
+        free(addr_str);
         otp_socket_os_close(sockfd);
         win32_iocp_forget_socket(glb, s);
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
         AVM_ABORT();
     }
+    op->buf = addr_str; /* owned by op until DNS complete frees it */
+    op->buf_len = (DWORD) (strlen(addr_str) + 1);
+    snprintf(op->dns_service, sizeof(op->dns_service), "%u", (unsigned) term_to_int(port));
+    op->dns_glb = glb;
+    op->dns_status = 0;
     op->process_id = ctx->process_id;
     op->socket = s;
     op->active = socket_data->active;
@@ -406,27 +413,25 @@ static bool start_client_tcp_connect(Context *ctx, term pid, term ref, term para
     op->ref_ticks = term_to_ref_ticks(ref);
     op->req_length = 0;
     op->flags = 0;
+    op->addr_len = 0;
 
     socket_data->sockfd = sockfd;
-
-    BOOL cex_ok = ConnectExFn(s, addr, (int) addr_len, NULL, 0, NULL, &op->overlapped);
-    freeaddrinfo(server_info);
-    if (!cex_ok) {
-        int wsa = WSAGetLastError();
-        if (wsa != WSA_IO_PENDING && wsa != ERROR_IO_PENDING) {
-            win32_sock_error();
-            win32_iocp_op_free(op);
-            otp_socket_os_close(sockfd);
-            win32_iocp_forget_socket(glb, s);
-            socket_data->sockfd = -1;
-            port_ensure_available(ctx, 12);
-            port_send_reply(ctx, pid, ref, port_create_sys_error_tuple(ctx, CONNECT_ATOM, errno));
-            return false;
-        }
-    }
     win32_iocp_op_track(glb, op);
     socket_data->passive_op = op; /* exclusive with recv/accept wait */
-    TRACE("socket_driver|start_connect: ConnectEx posted fd=%i\n", sockfd);
+
+    TRACE("socket_driver:start_connect: async DNS %s:%s fd=%i\n", addr_str, op->dns_service, sockfd);
+
+    if (!QueueUserWorkItem(win32_dns_resolve_worker, op, WT_EXECUTEDEFAULT)) {
+        list_remove(&op->list_head);
+        socket_data->passive_op = NULL;
+        win32_iocp_op_free(op);
+        otp_socket_os_close(sockfd);
+        win32_iocp_forget_socket(glb, s);
+        socket_data->sockfd = -1;
+        port_ensure_available(ctx, 12);
+        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, ERROR_ATOM));
+        return false;
+    }
     return true;
 }
 
@@ -1327,7 +1332,8 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
     }
 
     if (op->kind != Win32IocpOpDriverRecv && op->kind != Win32IocpOpDriverRecvFrom
-        && op->kind != Win32IocpOpDriverAccept && op->kind != Win32IocpOpDriverConnect) {
+        && op->kind != Win32IocpOpDriverAccept && op->kind != Win32IocpOpDriverConnect
+        && op->kind != Win32IocpOpDriverDns) {
         win32_iocp_op_free(op);
         return;
     }
@@ -1335,6 +1341,7 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
     bool is_recvfrom = (op->kind == Win32IocpOpDriverRecvFrom);
     bool is_accept = (op->kind == Win32IocpOpDriverAccept);
     bool is_connect = (op->kind == Win32IocpOpDriverConnect);
+    bool is_dns = (op->kind == Win32IocpOpDriverDns);
     bool is_active = op->active;
     term syscall_atom = is_recvfrom ? RECVFROM_ATOM : RECV_ATOM;
 
@@ -1350,6 +1357,109 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
                 socket_data->active_op = NULL;
             }
         }
+    }
+
+    /* -------- Async DNS: then post ConnectEx or error -------- */
+    if (is_dns) {
+        term reply_pid = term_from_local_process_id((uint32_t) op->reply_pid);
+        uint64_t ref_ticks = op->ref_ticks;
+        SOCKET s = op->socket;
+        int dns_status = op->dns_status;
+        int addr_len = op->addr_len;
+        struct sockaddr_storage resolved = op->addr;
+        bool want_active = op->active;
+
+        free(op->buf);
+        op->buf = NULL;
+        op->buf_len = 0;
+        op->dns_glb = NULL;
+
+        if (ctx == NULL || socket_data == NULL) {
+            closesocket(s);
+            win32_iocp_op_free(op);
+            return;
+        }
+
+        if (dns_status != 0) {
+            BEGIN_WITH_STACK_HEAP(12, heap);
+            term ref = term_from_ref_ticks(ref_ticks, &heap);
+            term reply = port_heap_create_reply(&heap, ref,
+                port_heap_create_sys_error_tuple(&heap, GETADDRINFO_ATOM, dns_status));
+            port_send_message_nolock(glb, reply_pid, reply);
+            END_WITH_STACK_HEAP(heap, glb);
+            otp_socket_os_close(socket_data->sockfd);
+            win32_iocp_forget_socket(glb, s);
+            socket_data->sockfd = -1;
+            globalcontext_get_process_unlock(glb, ctx);
+            win32_iocp_op_free(op);
+            return;
+        }
+
+        if (addr_len <= 0) {
+            BEGIN_WITH_STACK_HEAP(12, heap);
+            term ref = term_from_ref_ticks(ref_ticks, &heap);
+            term reply = port_heap_create_reply(
+                &heap, ref, port_heap_create_error_tuple(&heap, NO_SUCH_HOST_ATOM));
+            port_send_message_nolock(glb, reply_pid, reply);
+            END_WITH_STACK_HEAP(heap, glb);
+            otp_socket_os_close(socket_data->sockfd);
+            win32_iocp_forget_socket(glb, s);
+            socket_data->sockfd = -1;
+            globalcontext_get_process_unlock(glb, ctx);
+            win32_iocp_op_free(op);
+            return;
+        }
+
+        LPFN_CONNECTEX ConnectExFn = win32_get_connectex(s);
+        if (ConnectExFn == NULL) {
+            BEGIN_WITH_STACK_HEAP(12, heap);
+            term ref = term_from_ref_ticks(ref_ticks, &heap);
+            term reply = port_heap_create_reply(
+                &heap, ref, port_heap_create_error_tuple(&heap, ERROR_ATOM));
+            port_send_message_nolock(glb, reply_pid, reply);
+            END_WITH_STACK_HEAP(heap, glb);
+            otp_socket_os_close(socket_data->sockfd);
+            win32_iocp_forget_socket(glb, s);
+            socket_data->sockfd = -1;
+            globalcontext_get_process_unlock(glb, ctx);
+            win32_iocp_op_free(op);
+            return;
+        }
+
+        /* Morph DNS op into ConnectEx op (same reply target / active flags). */
+        memset(&op->overlapped, 0, sizeof(op->overlapped));
+        op->kind = Win32IocpOpDriverConnect;
+        op->cancelled = false;
+        op->active = want_active;
+        op->addr = resolved;
+        op->addr_len = addr_len;
+
+        BOOL cex_ok = ConnectExFn(s, (struct sockaddr *) &op->addr, op->addr_len, NULL, 0, NULL,
+            &op->overlapped);
+        if (!cex_ok) {
+            int wsa = WSAGetLastError();
+            if (wsa != WSA_IO_PENDING && wsa != ERROR_IO_PENDING) {
+                win32_sock_error();
+                BEGIN_WITH_STACK_HEAP(12, heap);
+                term ref = term_from_ref_ticks(ref_ticks, &heap);
+                term reply = port_heap_create_reply(
+                    &heap, ref, port_heap_create_sys_error_tuple(&heap, CONNECT_ATOM, errno));
+                port_send_message_nolock(glb, reply_pid, reply);
+                END_WITH_STACK_HEAP(heap, glb);
+                otp_socket_os_close(socket_data->sockfd);
+                win32_iocp_forget_socket(glb, s);
+                socket_data->sockfd = -1;
+                globalcontext_get_process_unlock(glb, ctx);
+                win32_iocp_op_free(op);
+                return;
+            }
+        }
+        win32_iocp_op_track(glb, op);
+        socket_data->passive_op = op;
+        TRACE("socket_driver_iocp_complete: DNS ok, ConnectEx posted fd=%i\n",
+            socket_data->sockfd);
+        globalcontext_get_process_unlock(glb, ctx);
+        return;
     }
 
     /* -------- ConnectEx: ok | {error, Reason} -------- */

@@ -80,6 +80,7 @@ enum Win32IocpOpKind
     Win32IocpOpDriverRecvFrom = 3, /* UDP WSARecvFrom completion */
     Win32IocpOpDriverAccept = 4, /* TCP AcceptEx completion */
     Win32IocpOpDriverConnect = 5, /* TCP ConnectEx completion */
+    Win32IocpOpDriverDns = 6, /* getaddrinfo finished (worker → PQCS) */
 };
 
 /**
@@ -110,11 +111,15 @@ struct Win32IocpOp
     DWORD bytes_got; /* passive TCP partial fill of buf[0..req_length) */
     /* Passive recv/accept: monotonic ms deadline; 0 = infinity (no timeout). */
     uint64_t deadline_ms;
-    /* RecvFrom peer */
+    /* RecvFrom peer / DNS resolved sockaddr */
     struct sockaddr_storage addr;
     int addr_len;
     /* AcceptEx: pre-created client socket (INVALID_SOCKET if unused) */
     SOCKET accept_socket;
+    /* Async DNS (Win32IocpOpDriverDns): host in buf; worker posts PQCS. */
+    GlobalContext *dns_glb;
+    int dns_status;
+    char dns_service[16];
 };
 
 struct GenericWin32PlatformData

@@ -212,6 +212,7 @@ static bool win32_iocp_drain_one(GlobalContext *glb, struct GenericWin32Platform
         case Win32IocpOpDriverRecvFrom:
         case Win32IocpOpDriverAccept:
         case Win32IocpOpDriverConnect:
+        case Win32IocpOpDriverDns:
             if (op->cancelled || (!ok && GetLastError() == ERROR_OPERATION_ABORTED)) {
                 win32_iocp_op_free(op);
             } else {
