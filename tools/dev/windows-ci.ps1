@@ -260,12 +260,72 @@ if (-not $SkipTests) {
         }
 
         # Lib suites under AtomVM.
-        # Soft suites may return non-zero for missing sockets/posix modules, but must not crash.
+        # Soft suites may return non-zero for known gaps (subprocess, DNS hijack, flakes).
+        # Those often kill the suite process with badmatch → VM "CRASH" dumps on stderr.
+        # That is a process dump, not a native crash; Soft=true absorbs exit 1.
+        # Soft suite output is redirected to a log so the console stays readable.
         function Test-IsNativeCrash {
             param([int]$Code)
             # Win32 access violation 0xC0000005 = -1073741819; other NTSTATUS abort codes < -1000000
             return ($Code -eq -1073741819) -or ($Code -lt -1000000) -or ($Code -gt 1000000)
         }
+
+        function Write-AvmSuiteLogSummary {
+            param(
+                [string]$SuiteName,
+                [string]$LogPath,
+                [int]$ExitCode
+            )
+            if (-not (Test-Path $LogPath)) {
+                Write-Host "  (no log at $LogPath)" -ForegroundColor DarkYellow
+                return
+            }
+            $text = Get-Content -LiteralPath $LogPath -Raw -ErrorAction SilentlyContinue
+            if ([string]::IsNullOrEmpty($text)) {
+                Write-Host "  (empty log: $LogPath)" -ForegroundColor DarkYellow
+                return
+            }
+
+            $crashDumpCount = ([regex]::Matches($text, '\*\*End Of Crash Report\*\*')).Count
+            $failedModules = [System.Collections.Generic.List[string]]::new()
+
+            # etest:test displays [{test_foo,ok},{test_bar,{exception,...}},...]
+            # Do not match stacktrace lines like [{test_gen_server,init,1,[{file,...
+            # Results entries are ,ok} or ,{exception... — never ,FunName,Arity.
+            $resultsLine = $null
+            foreach ($line in ($text -split "`r?`n")) {
+                if ($line -match '\{test_[a-zA-Z0-9_]+,(ok[\},]|\{exception|\{fail)') {
+                    # Prefer the longest proplist-like line (full suite results).
+                    if ($null -eq $resultsLine -or $line.Length -gt $resultsLine.Length) {
+                        $resultsLine = $line
+                    }
+                }
+            }
+            if ($resultsLine) {
+                # Non-ok module results only (unique). Nested stack frames inside exception
+                # also mention {test_foo,fun,0,...} — require ,{exception or ,{fail after name.
+                foreach ($m in [regex]::Matches($resultsLine, '\{(test_[a-zA-Z0-9_]+),(\{exception|\{fail)')) {
+                    $failedModules.Add($m.Groups[1].Value) | Out-Null
+                }
+            }
+            $failedModules = @($failedModules | Select-Object -Unique)
+
+            Write-Host "  exit=$ExitCode  failed_modules=$($failedModules.Count)  vm_crash_dump_markers=$crashDumpCount" -ForegroundColor Yellow
+            if ($failedModules.Count -gt 0) {
+                Write-Host "  modules: $($failedModules -join ', ')" -ForegroundColor Yellow
+            } elseif ($ExitCode -ne 0) {
+                Write-Host "  (could not parse module list; see full log)" -ForegroundColor DarkYellow
+            }
+            if ($crashDumpCount -gt 0) {
+                Write-Host "  note: '**End Of Crash Report**' markers are VM process dumps (intentional crash tests + suite fail path), not native CI crashes" -ForegroundColor DarkGray
+            }
+            Write-Host "  log: $LogPath" -ForegroundColor Cyan
+        }
+
+        $ciLogDir = Join-Path $buildPath "ci-logs"
+        New-Item -ItemType Directory -Force -Path $ciLogDir | Out-Null
+        # Shared stamp for this CI run so soft suite logs group together.
+        $ciLogStamp = Get-Date -Format "yyyyMMdd-HHmmss"
 
         $libSuites = @(
             @{ Name = "test_alisp"; Soft = $false },
@@ -282,19 +342,49 @@ if (-not $SkipTests) {
             if (-not $atomvmlib) {
                 $atomvmlib = Get-ChildItem $buildPath -Recurse -Filter "atomvmlib.avm" -ErrorAction SilentlyContinue | Select-Object -First 1
             }
-            Write-Host "==> $($suite.Name).avm (Soft=$($suite.Soft))" -ForegroundColor Cyan
-            & $atomvm $avm.FullName $atomvmlib.FullName
-            $suiteExit = $LASTEXITCODE
-            if ($suiteExit -ne 0) {
-                if (Test-IsNativeCrash $suiteExit) {
-                    throw "$($suite.Name) native crash (exit $suiteExit) — not allowed"
+
+            if ($suite.Soft) {
+                $logPath = Join-Path $ciLogDir "$($suite.Name)-$ciLogStamp.log"
+                $errPath = Join-Path $ciLogDir "$($suite.Name)-$ciLogStamp.stderr.log"
+                Write-Host "==> $($suite.Name).avm (Soft=True; output redirected)" -ForegroundColor Cyan
+                # stdout + stderr must be separate files for Start-Process; merge after.
+                $p = Start-Process -FilePath $atomvm `
+                    -ArgumentList @($avm.FullName, $atomvmlib.FullName) `
+                    -NoNewWindow -Wait -PassThru `
+                    -RedirectStandardOutput $logPath `
+                    -RedirectStandardError $errPath
+                if (Test-Path -LiteralPath $errPath) {
+                    $stderrPart = Get-Content -LiteralPath $errPath -Raw -ErrorAction SilentlyContinue
+                    if (-not [string]::IsNullOrEmpty($stderrPart)) {
+                        Add-Content -LiteralPath $logPath -Value "`n----- stderr (VM crash dumps / diagnostics) -----`n$stderrPart"
+                    }
+                    Remove-Item -LiteralPath $errPath -Force -ErrorAction SilentlyContinue
                 }
-                if ($suite.Soft) {
-                    Write-Warning "$($suite.Name) failed with exit code $suiteExit (soft: subprocess/DNS-hijack/timer flake; not a native crash)"
+                $suiteExit = $p.ExitCode
+                if ($null -eq $suiteExit) { $suiteExit = -1 }
+
+                if (Test-IsNativeCrash $suiteExit) {
+                    Write-Host "  NATIVE CRASH — full log:" -ForegroundColor Red
+                    Write-Host "  log: $logPath" -ForegroundColor Red
+                    throw "$($suite.Name) native crash (exit $suiteExit) — not allowed (see $logPath)"
+                }
+                if ($suiteExit -ne 0) {
+                    Write-Warning "$($suite.Name) soft-fail exit $suiteExit (known gaps: subprocess/DNS-hijack/timer; not native crash)"
+                    Write-AvmSuiteLogSummary -SuiteName $suite.Name -LogPath $logPath -ExitCode $suiteExit
                 } else {
-                    throw "$($suite.Name) failed with exit code $suiteExit"
+                    Write-Host "$($suite.Name) OK" -ForegroundColor Green
+                    Write-Host "  log: $logPath" -ForegroundColor DarkGray
                 }
             } else {
+                Write-Host "==> $($suite.Name).avm (Soft=False)" -ForegroundColor Cyan
+                & $atomvm $avm.FullName $atomvmlib.FullName
+                $suiteExit = $LASTEXITCODE
+                if ($suiteExit -ne 0) {
+                    if (Test-IsNativeCrash $suiteExit) {
+                        throw "$($suite.Name) native crash (exit $suiteExit) — not allowed"
+                    }
+                    throw "$($suite.Name) failed with exit code $suiteExit"
+                }
                 Write-Host "$($suite.Name) OK" -ForegroundColor Green
             }
         }
