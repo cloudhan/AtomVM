@@ -90,10 +90,12 @@ recv(Socket, Length) ->
     recv(Socket, Length, infinity).
 
 %% @hidden
--spec recv(Socket :: inet:socket(), Length :: non_neg_integer(), Timeout :: non_neg_integer()) ->
+-spec recv(Socket :: inet:socket(), Length :: non_neg_integer(), Timeout :: timeout()) ->
     {ok, packet()} | {error, Reason :: reason()}.
 recv(Socket, Length, Timeout) ->
-    call(Socket, {recv, Length, Timeout}).
+    %% Timeout is enforced by the driver on Windows (IOCP deadline) and by
+    %% port:call/3 as a portable upper bound (same pattern as gen_udp_inet).
+    call(Socket, {recv, Length, Timeout}, Timeout).
 
 %% @hidden
 -spec listen(Port :: inet:port_number(), Options :: [listen_option()]) ->
@@ -127,7 +129,7 @@ accept(ListenSocket) ->
 -spec accept(ListenSocket :: inet:socket(), Timeout :: timeout()) ->
     {ok, Socket :: inet:socket()} | {error, Reason :: reason()}.
 accept(ListenSocket, Timeout) ->
-    case call(ListenSocket, {accept, Timeout}) of
+    case call(ListenSocket, {accept, Timeout}, Timeout) of
         {ok, Socket} when is_pid(Socket) ->
             {ok, Socket};
         ErrorReason ->
@@ -243,7 +245,11 @@ is_valid_ip_range(_Address) ->
 
 %% @private
 call(Port, Msg) ->
-    case port:call(Port, Msg) of
+    call(Port, Msg, infinity).
+
+%% @private
+call(Port, Msg, Timeout) ->
+    case port:call(Port, Msg, Timeout) of
         {error, noproc} -> {error, closed};
         out_of_memory -> {error, enomem};
         Result -> Result

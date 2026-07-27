@@ -108,6 +108,8 @@ struct Win32IocpOp
     uint64_t ref_ticks;
     size_t req_length; /* passive TCP: accumulate until this many bytes (0 = any) */
     DWORD bytes_got; /* passive TCP partial fill of buf[0..req_length) */
+    /* Passive recv/accept: monotonic ms deadline; 0 = infinity (no timeout). */
+    uint64_t deadline_ms;
     /* RecvFrom peer */
     struct sockaddr_storage addr;
     int addr_len;
@@ -172,6 +174,17 @@ void win32_iocp_op_track(GlobalContext *glb, struct Win32IocpOp *op);
  */
 void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOOL ok,
     DWORD transferred);
+
+/**
+ * @brief Fire passive recv/accept timeouts (reply + CancelIoEx); run from sys_poll_events.
+ * @return true if any timeout was handled (caller should re-sample events).
+ */
+bool socket_driver_check_timeouts(GlobalContext *glb);
+
+/**
+ * @brief Milliseconds until the earliest passive deadline, or UINT64_MAX if none.
+ */
+uint64_t socket_driver_ms_to_next_deadline(GlobalContext *glb);
 
 #ifdef __cplusplus
 }

@@ -440,6 +440,12 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
     DWORD remaining = (timeout_ms < 0) ? INFINITE : (DWORD) timeout_ms;
 
     for (;;) {
+        /* Passive recv/accept deadlines: reply {error,timeout} + CancelIoEx. */
+        if (socket_driver_check_timeouts(glb)) {
+            win32_iocp_drain_all_ready(glb, platform);
+            return;
+        }
+
         bool iocp_work = false;
         while (win32_iocp_drain_one(glb, platform, 0)) {
             iocp_work = true;
@@ -476,10 +482,22 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
 
         have_iocp = win32_iocp_ops_pending(platform);
 
+        /* Do not sleep past the next passive op deadline. */
+        uint64_t to_deadline = socket_driver_ms_to_next_deadline(glb);
+        if (to_deadline != UINT64_MAX) {
+            DWORD cap = (to_deadline > (uint64_t) INFINITE) ? INFINITE : (DWORD) to_deadline;
+            if (remaining == INFINITE || cap < remaining) {
+                remaining = cap;
+            }
+        }
+
         if (have_poll && !have_iocp) {
             INT to = (remaining == INFINITE) ? -1 : (INT) remaining;
             int nready = WSAPoll(platform->poll_fds, (ULONG) poll_index, to);
             if (nready <= 0) {
+                if (socket_driver_check_timeouts(glb)) {
+                    win32_iocp_drain_all_ready(glb, platform);
+                }
                 return;
             }
             if (select_poll_count > 0) {
@@ -502,6 +520,9 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
 
         if (have_iocp && !have_poll) {
             if (!win32_iocp_drain_one(glb, platform, remaining)) {
+                if (socket_driver_check_timeouts(glb)) {
+                    win32_iocp_drain_all_ready(glb, platform);
+                }
                 return;
             }
             win32_iocp_drain_all_ready(glb, platform);
@@ -540,6 +561,9 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
         }
         if (remaining != INFINITE) {
             if (remaining <= slice) {
+                if (socket_driver_check_timeouts(glb)) {
+                    win32_iocp_drain_all_ready(glb, platform);
+                }
                 return;
             }
             remaining -= slice;

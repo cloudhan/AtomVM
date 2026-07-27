@@ -858,11 +858,33 @@ static bool arm_active_recv(Context *ctx, bool is_recvfrom)
 }
 
 /**
+ * @brief Convert gen_* timeout term to absolute monotonic ms deadline.
+ * @return 0 for infinity / invalid non-integer (treated as no deadline).
+ */
+static uint64_t passive_deadline_from_timeout(term timeout)
+{
+    if (timeout == INFINITY_ATOM) {
+        return 0;
+    }
+    if (!term_is_any_integer(timeout)) {
+        return 0;
+    }
+    avm_int64_t ms = term_maybe_unbox_int64(timeout);
+    if (ms < 0) {
+        return 0;
+    }
+    uint64_t now_ms = sys_monotonic_time_u64_to_ms(sys_monotonic_time_u64());
+    return now_ms + (uint64_t) ms;
+}
+
+/**
  * @brief Arm passive overlapped recv (TCP WSARecv or UDP WSARecvFrom).
  * @details TCP with length>0 accumulates via re-arm (OTP MSG_WAITALL-like).
  * Never pairs with EventListener on the same SOCKET.
+ * Finite @p timeout schedules CancelIoEx + {error, timeout} via poll deadlines.
  */
-static void arm_passive_iocp_recv(Context *ctx, term pid, term ref, term length, bool is_recvfrom)
+static void arm_passive_iocp_recv(
+    Context *ctx, term pid, term ref, term length, term timeout, bool is_recvfrom)
 {
     GlobalContext *glb = ctx->global;
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
@@ -912,6 +934,7 @@ static void arm_passive_iocp_recv(Context *ctx, term pid, term ref, term length,
     op->ref_ticks = term_to_ref_ticks(ref);
     op->req_length = req_length;
     op->bytes_got = 0;
+    op->deadline_ms = passive_deadline_from_timeout(timeout);
     op->flags = 0;
     op->addr_len = (int) sizeof(op->addr);
 
@@ -945,14 +968,12 @@ static void arm_passive_iocp_recv(Context *ctx, term pid, term ref, term length,
 
 void socket_driver_do_recvfrom(Context *ctx, term pid, term ref, term length, term timeout)
 {
-    UNUSED(timeout);
-    arm_passive_iocp_recv(ctx, pid, ref, length, true);
+    arm_passive_iocp_recv(ctx, pid, ref, length, timeout, true);
 }
 
 void socket_driver_do_recv(Context *ctx, term pid, term ref, term length, term timeout)
 {
-    UNUSED(timeout);
-    arm_passive_iocp_recv(ctx, pid, ref, length, false);
+    arm_passive_iocp_recv(ctx, pid, ref, length, timeout, false);
 }
 
 //
@@ -993,8 +1014,6 @@ static LPFN_ACCEPTEX win32_get_acceptex(SOCKET listen_s)
 
 void socket_driver_do_accept(Context *ctx, term pid, term ref, term timeout)
 {
-    UNUSED(timeout);
-
     GlobalContext *glb = ctx->global;
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
 
@@ -1050,6 +1069,7 @@ void socket_driver_do_accept(Context *ctx, term pid, term ref, term timeout)
     op->reply_pid = term_to_local_process_id(pid);
     op->ref_ticks = term_to_ref_ticks(ref);
     op->req_length = 0;
+    op->deadline_ms = passive_deadline_from_timeout(timeout);
     op->flags = 0;
 
     DWORD bytes_received = 0;
@@ -1067,6 +1087,83 @@ void socket_driver_do_accept(Context *ctx, term pid, term ref, term timeout)
     }
     win32_iocp_op_track(glb, op);
     socket_data->passive_op = op;
+}
+
+bool socket_driver_check_timeouts(GlobalContext *glb)
+{
+    struct GenericWin32PlatformData *platform = glb->platform_data;
+    if (IS_NULL_PTR(platform)) {
+        return false;
+    }
+
+    uint64_t now_ms = sys_monotonic_time_u64_to_ms(sys_monotonic_time_u64());
+    bool any = false;
+    struct ListHead *item;
+    LIST_FOR_EACH (item, &platform->pending_ops) {
+        struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
+        if (op->cancelled || op->active || op->deadline_ms == 0 || now_ms < op->deadline_ms) {
+            continue;
+        }
+        if (op->kind != Win32IocpOpDriverRecv && op->kind != Win32IocpOpDriverRecvFrom
+            && op->kind != Win32IocpOpDriverAccept) {
+            continue;
+        }
+
+        /* Single reply wins: mark cancelled before CancelIoEx completion. */
+        op->cancelled = true;
+        any = true;
+
+        Context *ctx = globalcontext_get_process_lock(glb, op->process_id);
+        if (ctx != NULL) {
+            SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
+            if (socket_data != NULL && socket_data->passive_op == op) {
+                socket_data->passive_op = NULL;
+            }
+            globalcontext_get_process_unlock(glb, ctx);
+        }
+
+        term reply_pid = term_from_local_process_id((uint32_t) op->reply_pid);
+        BEGIN_WITH_STACK_HEAP(16, heap);
+        term ref = term_from_ref_ticks(op->ref_ticks, &heap);
+        term reply = port_heap_create_reply(
+            &heap, ref, port_heap_create_error_tuple(&heap, TIMEOUT_ATOM));
+        port_send_message_nolock(glb, reply_pid, reply);
+        END_WITH_STACK_HEAP(heap, glb);
+
+        /* Matching GQCS frees OVERLAPPED; do not free here. */
+        (void) CancelIoEx((HANDLE) op->socket, &op->overlapped);
+    }
+    return any;
+}
+
+uint64_t socket_driver_ms_to_next_deadline(GlobalContext *glb)
+{
+    struct GenericWin32PlatformData *platform = glb->platform_data;
+    if (IS_NULL_PTR(platform)) {
+        return UINT64_MAX;
+    }
+
+    uint64_t now_ms = sys_monotonic_time_u64_to_ms(sys_monotonic_time_u64());
+    uint64_t best = UINT64_MAX;
+    struct ListHead *item;
+    LIST_FOR_EACH (item, &platform->pending_ops) {
+        struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
+        if (op->cancelled || op->active || op->deadline_ms == 0) {
+            continue;
+        }
+        if (op->kind != Win32IocpOpDriverRecv && op->kind != Win32IocpOpDriverRecvFrom
+            && op->kind != Win32IocpOpDriverAccept) {
+            continue;
+        }
+        if (op->deadline_ms <= now_ms) {
+            return 0;
+        }
+        uint64_t delta = op->deadline_ms - now_ms;
+        if (delta < best) {
+            best = delta;
+        }
+    }
+    return best;
 }
 
 static NativeHandlerResult socket_consume_mailbox(Context *ctx)
