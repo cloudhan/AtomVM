@@ -31,6 +31,8 @@ set(HAVE_READDIR 1 CACHE INTERNAL "Have symbol readdir" FORCE)
 set(HAVE_MKFIFO "" CACHE INTERNAL "Have symbol mkfifo" FORCE)
 set(HAVE_UNLINK 1 CACHE INTERNAL "Have symbol unlink" FORCE)
 set(HAVE_EXECVE "" CACHE INTERNAL "Have symbol execve" FORCE)
+# Process spawn is a platform API (CreateProcess), not fake execve.
+set(HAVE_PLATFORM_PROCESS 1 CACHE INTERNAL "Have platform_process_spawn" FORCE)
 set(HAVE_CLOSEFROM "" CACHE INTERNAL "Have symbol closefrom" FORCE)
 set(HAVE_GETCWD 1 CACHE INTERNAL "Have symbol getcwd" FORCE)
 set(HAVE_PATH_MAX 1 CACHE INTERNAL "Have symbol PATH_MAX" FORCE)
@@ -78,6 +80,8 @@ endif()
 add_subdirectory(../../libAtomVM libAtomVM)
 # sys/socket.h probes fail on MSVC; enable OTP_SOCKET_BSD via Winsock instead.
 target_compile_definitions(libAtomVM PUBLIC HAVE_SOCKET HAVE_SELECT)
+# Process spawn is platform_process (CreateProcess), not execve.
+target_compile_definitions(libAtomVM PUBLIC HAVE_PLATFORM_PROCESS)
 # posix_nifs includes <unistd.h>/<dirent.h> — provide MSVC shims.
 target_include_directories(libAtomVM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/lib/posix_compat)
 target_link_libraries(AtomVM PRIVATE libAtomVM)

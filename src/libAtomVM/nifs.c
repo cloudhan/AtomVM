@@ -1024,7 +1024,7 @@ DEFINE_MATH_NIF(tanh)
 // Handle optional nifs
 #if HAVE_OPEN && HAVE_CLOSE
 #define IF_HAVE_OPEN_CLOSE(expr) (expr)
-#if HAVE_EXECVE
+#if HAVE_EXECVE || HAVE_PLATFORM_PROCESS
 #define IF_HAVE_EXECVE(expr) (expr)
 #else
 #define IF_HAVE_EXECVE(expr) NULL

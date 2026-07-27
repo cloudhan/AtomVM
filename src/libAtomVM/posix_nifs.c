@@ -66,6 +66,9 @@
 #if HAVE_EXECVE
 extern char **environ;
 #endif
+#if HAVE_PLATFORM_PROCESS
+#include "platform_process.h"
+#endif
 
 term posix_errno_to_term(int err, GlobalContext *glb)
 {
@@ -826,7 +829,7 @@ static term nif_atomvm_posix_select_stop(Context *ctx, int argc, term argv[])
     return OK_ATOM;
 }
 
-#if HAVE_EXECVE
+#if HAVE_EXECVE || HAVE_PLATFORM_PROCESS
 static void free_string_list(char **list)
 {
     if (IS_NULL_PTR(list)) {
@@ -885,20 +888,45 @@ static term nif_atomvm_subprocess(Context *ctx, int argc, term argv[])
         free(path);
         RAISE_ERROR(BADARG_ATOM);
     }
-    char **envp;
     char **envp_array = NULL;
-    if (argv[2] == UNDEFINED_ATOM) {
-        envp = environ;
-    } else {
+    if (argv[2] != UNDEFINED_ATOM) {
         envp_array = parse_string_list(argv[2]);
         if (IS_NULL_PTR(envp_array)) {
             free(path);
             free_string_list(args);
             RAISE_ERROR(BADARG_ATOM);
         }
-        envp = envp_array;
     }
 
+#if HAVE_PLATFORM_PROCESS
+    int32_t pid32 = 0;
+    int stdout_fd = -1;
+    /* NULL envp → inherit process environment (CreateProcess). */
+    int r = platform_process_spawn(
+        path, (char *const *) args, (char *const *) envp_array, &pid32, &stdout_fd);
+    free(path);
+    free_string_list(args);
+    free_string_list(envp_array);
+    if (r != 0) {
+        return error_tuple_maybe_gc(r, ctx);
+    }
+    if (UNLIKELY(memory_ensure_free_opt(ctx, TUPLE_SIZE(3) + TERM_BOXED_REFERENCE_RESOURCE_SIZE,
+                     MEMORY_CAN_SHRINK)
+            != MEMORY_GC_OK)) {
+        close(stdout_fd);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    term stdout_term = make_posix_fd_resource(ctx, stdout_fd);
+    if (term_is_invalid_term(stdout_term)) {
+        return stdout_term;
+    }
+    term result = term_alloc_tuple(3, &ctx->heap);
+    term_put_tuple_element(result, 0, OK_ATOM);
+    term_put_tuple_element(result, 1, term_from_int(pid32));
+    term_put_tuple_element(result, 2, stdout_term);
+    return result;
+#else
+    char **envp = (envp_array != NULL) ? envp_array : environ;
     int pstdout[2];
     int r = pipe(pstdout);
     if (r < 0) {
@@ -991,8 +1019,9 @@ static term nif_atomvm_subprocess(Context *ctx, int argc, term argv[])
     term_put_tuple_element(result, 2, stdout_term);
 
     return result;
+#endif /* !HAVE_PLATFORM_PROCESS */
 }
-#endif
+#endif /* HAVE_EXECVE || HAVE_PLATFORM_PROCESS */
 #endif
 
 #if HAVE_MKFIFO
@@ -1870,7 +1899,7 @@ const struct Nif atomvm_posix_select_stop_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_atomvm_posix_select_stop
 };
-#if HAVE_EXECVE
+#if HAVE_EXECVE || HAVE_PLATFORM_PROCESS
 const struct Nif atomvm_subprocess_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_atomvm_subprocess

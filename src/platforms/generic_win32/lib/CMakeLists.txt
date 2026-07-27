@@ -42,6 +42,7 @@ set(SOURCE_FILES
     sys.c
     win32_compat.c
     win32_posix.c
+    platform_process.c
     ../../../libAtomVM/inet.c
     ../../../libAtomVM/otp_net.c
     ../../../libAtomVM/otp_socket.c
