@@ -154,7 +154,7 @@ if (-not $RuntimeOnly) {
     # Host MVP + broader coverage artifacts
     $buildTargets = @(
         "--target",
-        "AtomVM", "atomvmlib", "hello_world",
+        "AtomVM", "atomvmlib", "hello_world", "logging_example", "code_lock",
         "test-mailbox", "test-structs", "test-heap", "test-enif",
         "test-erlang", "erlang_test_modules",
         "test_estdlib", "test_eavmlib", "test_alisp", "test_etest"
@@ -219,20 +219,30 @@ if (-not $SkipTests) {
         Write-Host "No C unit test executables found; skipping unit tests." -ForegroundColor Yellow
     }
 
-    # Smoke: hello_world (required for full MVP builds)
-    $hello = Get-ChildItem $buildPath -Recurse -Filter "hello_world.avm" -ErrorAction SilentlyContinue | Select-Object -First 1
+    # Smoke: host-runnable examples (required for full MVP builds)
     $atomvmlib = Get-ChildItem $buildPath -Recurse -Filter "atomvmlib.avm" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($hello -and $atomvmlib) {
-        Write-Host "==> smoke hello_world.avm" -ForegroundColor Cyan
-        & $atomvm $hello.FullName $atomvmlib.FullName
-        if ($LASTEXITCODE -ne 0) {
-            throw "hello_world smoke failed"
+    $smokeExamples = @("hello_world", "logging_example", "code_lock")
+    if ($atomvmlib) {
+        foreach ($name in $smokeExamples) {
+            $avm = Get-ChildItem $buildPath -Recurse -Filter "$name.avm" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $avm) {
+                if (-not $RuntimeOnly) {
+                    throw "$name.avm missing — full MVP requires Erlang libs (rebar3/packbeam, not -RuntimeOnly)"
+                }
+                Write-Host "$name.avm not found; skip smoke (-RuntimeOnly)." -ForegroundColor Yellow
+                continue
+            }
+            Write-Host "==> smoke $name.avm" -ForegroundColor Cyan
+            & $atomvm $avm.FullName $atomvmlib.FullName
+            if ($LASTEXITCODE -ne 0) {
+                throw "$name smoke failed with exit code $LASTEXITCODE"
+            }
+            Write-Host "$name smoke OK" -ForegroundColor Green
         }
-        Write-Host "hello_world smoke OK" -ForegroundColor Green
     } elseif (-not $RuntimeOnly) {
-        throw "hello_world.avm / atomvmlib.avm missing — full MVP requires Erlang libs (rebar3/packbeam, not -RuntimeOnly)"
+        throw "atomvmlib.avm missing — full MVP requires Erlang libs (rebar3/packbeam, not -RuntimeOnly)"
     } else {
-        Write-Host "hello_world.avm / atomvmlib.avm not found; skip AVM smoke (-RuntimeOnly)." -ForegroundColor Yellow
+        Write-Host "atomvmlib.avm not found; skip AVM smoke (-RuntimeOnly)." -ForegroundColor Yellow
     }
 
     if (-not $RuntimeOnly) {
@@ -247,6 +257,23 @@ if (-not $SkipTests) {
             } else {
                 # Exit 1 = FAILED modules; negative / large = native crash (e.g. 0xC0000005).
                 throw "test-erlang failed with exit code $teExit (expected 0)"
+            }
+
+            # Short hang/race stress for modules that historically deadlocked under SMP/IOCP.
+            # Full soak stays manual via tools/dev/stress-test-erlang.ps1.
+            $stressScript = Join-Path $RepoRoot "tools\dev\stress-test-erlang.ps1"
+            if (Test-Path $stressScript) {
+                Write-Host "==> stress-test-erlang (prime_smp, short)" -ForegroundColor Cyan
+                & powershell -NoProfile -ExecutionPolicy Bypass -File $stressScript `
+                    -BuildDir $buildPath `
+                    -Tests @("prime_smp") `
+                    -Iterations 30 `
+                    -TimeoutSec 15
+                if ($LASTEXITCODE -ne 0) {
+                    throw "stress-test-erlang failed with exit code $LASTEXITCODE"
+                }
+            } else {
+                Write-Warning "stress-test-erlang.ps1 missing; skip short stress"
             }
         } else {
             throw "test-erlang.exe missing"
@@ -320,11 +347,13 @@ if (-not $SkipTests) {
         # Shared stamp for this CI run so soft suite logs group together.
         $ciLogStamp = Get-Date -Format "yyyyMMdd-HHmmss"
 
+        # estdlib/eavmlib are hard-fail: host MVP is green; Soft remains available
+        # for temporary re-enable if env flakes need a safety net.
         $libSuites = @(
             @{ Name = "test_alisp"; Soft = $false },
             @{ Name = "test_etest"; Soft = $false },
-            @{ Name = "test_estdlib"; Soft = $true },
-            @{ Name = "test_eavmlib"; Soft = $true }
+            @{ Name = "test_estdlib"; Soft = $false },
+            @{ Name = "test_eavmlib"; Soft = $false }
         )
         foreach ($suite in $libSuites) {
             $avm = Get-ChildItem $buildPath -Recurse -Filter "$($suite.Name).avm" -ErrorAction SilentlyContinue | Select-Object -First 1
