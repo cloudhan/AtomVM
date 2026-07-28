@@ -18,6 +18,38 @@
 # SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
 #
 
+# Path to packbeam launcher (escript or .cmd on Windows). Set by tools/packbeam.
+if(NOT DEFINED AVM_PACKBEAM OR AVM_PACKBEAM STREQUAL "")
+    set(AVM_PACKBEAM ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam)
+endif()
+
+# Build a custom_command COMMAND list that:
+#   1) creates beams + temp dirs (cmake -E make_directory)
+#   2) runs elixirc into the temp dir
+#   3) copies each known Elixir.<Module>.beam into beams/
+#   4) removes the temp dir (cmake -E remove_directory)
+#
+# No shell, no PowerShell, no glob — module names must be listed explicitly.
+macro(_elixir_compile_cmds _src_ex _tmp_dir _beams_dir)
+    set(_elixir_cmds
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${_beams_dir} ${_tmp_dir}
+        COMMAND ${ELIXIRC_PATH}
+            --no-docs --no-debug-info --ignore-module-conflict
+            -o ${_tmp_dir}/
+            ${_src_ex}
+    )
+    foreach(_mod ${ARGN})
+        list(APPEND _elixir_cmds
+            COMMAND ${CMAKE_COMMAND} -E copy
+                ${_tmp_dir}/Elixir.${_mod}.beam
+                ${_beams_dir}/Elixir.${_mod}.beam
+        )
+    endforeach()
+    list(APPEND _elixir_cmds
+        COMMAND ${CMAKE_COMMAND} -E remove_directory ${_tmp_dir}
+    )
+endmacro()
+
 # Compile a single .ex source that defines multiple modules.
 # All module names must be listed, and OUTPUT names the variable
 # that receives the beam paths (for passing to pack_archive).
@@ -49,19 +81,19 @@ macro(compile_multi source_file)
             )
         endif()
     endforeach()
+
+    set(_cm_tmp "${CMAKE_CURRENT_BINARY_DIR}/beams.tmp.multi.${_cm_outvar}")
+    set(_cm_beams "${CMAKE_CURRENT_BINARY_DIR}/beams")
+    _elixir_compile_cmds(
+        ${CMAKE_CURRENT_SOURCE_DIR}/${source_file}
+        ${_cm_tmp}
+        ${_cm_beams}
+        ${_cm_modules}
+    )
+
     add_custom_command(
         OUTPUT ${_cm_outputs}
-        COMMAND mkdir -p
-            ${CMAKE_CURRENT_BINARY_DIR}/beams
-            ${CMAKE_CURRENT_BINARY_DIR}/beams.tmp.multi.${_cm_outvar}
-        COMMAND elixirc --no-docs --no-debug-info
-            --ignore-module-conflict
-            -o ${CMAKE_CURRENT_BINARY_DIR}/beams.tmp.multi.${_cm_outvar}/
-            ${CMAKE_CURRENT_SOURCE_DIR}/${source_file}
-        COMMAND sh -c
-            "mv ${CMAKE_CURRENT_BINARY_DIR}/beams.tmp.multi.${_cm_outvar}/Elixir.*.beam ${CMAKE_CURRENT_BINARY_DIR}/beams/"
-        COMMAND rmdir
-            ${CMAKE_CURRENT_BINARY_DIR}/beams.tmp.multi.${_cm_outvar}
+        ${_elixir_cmds}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source_file}
         COMMENT "Compiling ${source_file}"
         VERBATIM
@@ -86,18 +118,23 @@ macro(pack_archive avm_name)
         endif()
     endforeach()
 
+    set(_pa_beams_dir ${CMAKE_CURRENT_BINARY_DIR}/beams)
     foreach(module_name ${_pa_modules})
+        set(_pa_tmp ${CMAKE_CURRENT_BINARY_DIR}/beams.tmp.${module_name})
+        _elixir_compile_cmds(
+            ${CMAKE_CURRENT_SOURCE_DIR}/${module_name}.ex
+            ${_pa_tmp}
+            ${_pa_beams_dir}
+            ${module_name}
+        )
         add_custom_command(
-            OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/beams/Elixir.${module_name}.beam
-            COMMAND mkdir -p ${CMAKE_CURRENT_BINARY_DIR}/beams ${CMAKE_CURRENT_BINARY_DIR}/beams.tmp.${module_name}
-            COMMAND elixirc --no-docs --no-debug-info --ignore-module-conflict -o ${CMAKE_CURRENT_BINARY_DIR}/beams.tmp.${module_name}/ ${CMAKE_CURRENT_SOURCE_DIR}/${module_name}.ex
-            COMMAND sh -c "mv ${CMAKE_CURRENT_BINARY_DIR}/beams.tmp.${module_name}/Elixir.*.beam ${CMAKE_CURRENT_BINARY_DIR}/beams/"
-            COMMAND rmdir ${CMAKE_CURRENT_BINARY_DIR}/beams.tmp.${module_name}
+            OUTPUT ${_pa_beams_dir}/Elixir.${module_name}.beam
+            ${_elixir_cmds}
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${module_name}.ex
             COMMENT "Compiling ${module_name}.ex"
             VERBATIM
         )
-        set(BEAMS ${BEAMS} ${CMAKE_CURRENT_BINARY_DIR}/beams/Elixir.${module_name}.beam)
+        set(BEAMS ${BEAMS} ${_pa_beams_dir}/Elixir.${module_name}.beam)
     endforeach()
 
     set(BEAMS ${BEAMS} ${_pa_extra})
@@ -116,7 +153,7 @@ macro(pack_archive avm_name)
     add_custom_command(
         OUTPUT ${avm_name}.avm
         DEPENDS ${avm_name}_beams PackBEAM ${BEAMS}
-        COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create ${INCLUDE_LINES} ${avm_name}.avm ${BEAMS}
+        COMMAND ${AVM_PACKBEAM} create ${INCLUDE_LINES} ${avm_name}.avm ${BEAMS}
         COMMENT "Packing archive ${avm_name}.avm"
         VERBATIM
     )
@@ -130,9 +167,18 @@ endmacro()
 macro(pack_runnable avm_name main)
     find_package(Elixir REQUIRED)
 
+    set(_pr_out ${CMAKE_CURRENT_BINARY_DIR}/Elixir.${main}.beam)
+    set(_pr_tmp ${CMAKE_CURRENT_BINARY_DIR}/elixirc.tmp.${main})
+    _elixir_compile_cmds(
+        ${CMAKE_CURRENT_SOURCE_DIR}/${main}.ex
+        ${_pr_tmp}
+        ${CMAKE_CURRENT_BINARY_DIR}
+        ${main}
+    )
+    # _elixir_compile_cmds copies into binary dir as Elixir.<main>.beam
     add_custom_command(
-        OUTPUT Elixir.${main}.beam
-        COMMAND elixirc ${CMAKE_CURRENT_SOURCE_DIR}/${main}.ex
+        OUTPUT ${_pr_out}
+        ${_elixir_cmds}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${main}.ex
         COMMENT "Compiling ${main}.ex"
         VERBATIM
@@ -140,7 +186,7 @@ macro(pack_runnable avm_name main)
 
     add_custom_target(
         ${avm_name}_main
-        DEPENDS Elixir.${main}.beam
+        DEPENDS ${_pr_out}
     )
 
     if(AVM_RELEASE)
@@ -164,8 +210,8 @@ macro(pack_runnable avm_name main)
 
     add_custom_command(
         OUTPUT ${avm_name}.avm
-        DEPENDS ${avm_name}_main ${ARCHIVE_TARGETS} PackBEAM Elixir.${main}.beam ${ARCHIVES}
-        COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create ${PACKBEAM_PRUNE_ARGS} -s Elixir.${main} ${INCLUDE_LINES} ${avm_name}.avm Elixir.${main}.beam ${ARCHIVES}
+        DEPENDS ${avm_name}_main ${ARCHIVE_TARGETS} PackBEAM ${_pr_out} ${ARCHIVES}
+        COMMAND ${AVM_PACKBEAM} create ${PACKBEAM_PRUNE_ARGS} -s Elixir.${main} ${INCLUDE_LINES} ${avm_name}.avm ${_pr_out} ${ARCHIVES}
         COMMENT "Packing runnable ${avm_name}.avm"
         VERBATIM
     )
@@ -188,10 +234,17 @@ macro(pack_test avm_name main)
         set(ARCHIVES_TARGETS jit)
     endif()
 
-    # Compile the main module
+    set(_pt_main_out ${CMAKE_CURRENT_BINARY_DIR}/Elixir.${main}.beam)
+    set(_pt_main_tmp ${CMAKE_CURRENT_BINARY_DIR}/elixirc.tmp.${main})
+    _elixir_compile_cmds(
+        ${CMAKE_CURRENT_SOURCE_DIR}/${main}.ex
+        ${_pt_main_tmp}
+        ${CMAKE_CURRENT_BINARY_DIR}
+        ${main}
+    )
     add_custom_command(
-        OUTPUT Elixir.${main}.beam
-        COMMAND elixirc ${CMAKE_CURRENT_SOURCE_DIR}/${main}.ex
+        OUTPUT ${_pt_main_out}
+        ${_elixir_cmds}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${main}.ex
         COMMENT "Compiling ${main}.ex"
         VERBATIM
@@ -199,19 +252,27 @@ macro(pack_test avm_name main)
 
     add_custom_target(
         ${avm_name}_main
-        DEPENDS Elixir.${main}.beam
+        DEPENDS ${_pt_main_out}
     )
 
     # Compile test modules
     foreach(module_name ${ARGN})
+        set(_pt_mod_out ${CMAKE_CURRENT_BINARY_DIR}/Elixir.${module_name}.beam)
+        set(_pt_mod_tmp ${CMAKE_CURRENT_BINARY_DIR}/elixirc.tmp.${module_name})
+        _elixir_compile_cmds(
+            ${CMAKE_CURRENT_SOURCE_DIR}/${module_name}.ex
+            ${_pt_mod_tmp}
+            ${CMAKE_CURRENT_BINARY_DIR}
+            ${module_name}
+        )
         add_custom_command(
-            OUTPUT Elixir.${module_name}.beam
-            COMMAND elixirc ${CMAKE_CURRENT_SOURCE_DIR}/${module_name}.ex
+            OUTPUT ${_pt_mod_out}
+            ${_elixir_cmds}
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${module_name}.ex
             COMMENT "Compiling ${module_name}.ex"
             VERBATIM
         )
-        set(TEST_BEAMS ${TEST_BEAMS} Elixir.${module_name}.beam)
+        set(TEST_BEAMS ${TEST_BEAMS} ${_pt_mod_out})
     endforeach()
 
     add_custom_target(
@@ -241,8 +302,8 @@ macro(pack_test avm_name main)
 
     add_custom_command(
         OUTPUT ${avm_name}.avm
-        DEPENDS ${avm_name}_main ${avm_name}_tests ${ARCHIVE_TARGETS} PackBEAM Elixir.${main}.beam ${TEST_BEAMS} ${ARCHIVES}
-        COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create ${INCLUDE_LINES} ${avm_name}.avm Elixir.${main}.beam ${TEST_BEAMS} ${ARCHIVES}
+        DEPENDS ${avm_name}_main ${avm_name}_tests ${ARCHIVE_TARGETS} PackBEAM ${_pt_main_out} ${TEST_BEAMS} ${ARCHIVES}
+        COMMAND ${AVM_PACKBEAM} create ${INCLUDE_LINES} ${avm_name}.avm ${_pt_main_out} ${TEST_BEAMS} ${ARCHIVES}
         COMMENT "Packing test ${avm_name}.avm"
         VERBATIM
     )

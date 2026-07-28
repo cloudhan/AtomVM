@@ -31,7 +31,7 @@ Set-Location $RepoRoot
 
 # Prefer project rebar3 wrapper; allow predownloaded escript in Downloads.
 $devTools = Join-Path $RepoRoot "tools\dev"
-$env:Path = "C:\Program Files\Erlang OTP\bin;$devTools;" + $env:Path
+$env:Path = "C:\Program Files\Erlang OTP\bin;C:\Program Files\Elixir\bin;$devTools;" + $env:Path
 $downloadsRebar = Join-Path $env:USERPROFILE "Downloads\rebar3"
 $localRebar = Join-Path $devTools "rebar3"
 if ((-not (Test-Path $localRebar)) -and (Test-Path $downloadsRebar)) {
@@ -159,6 +159,17 @@ if (-not $RuntimeOnly) {
         "test-erlang", "erlang_test_modules",
         "test_estdlib", "test_eavmlib", "test_alisp", "test_etest"
     )
+    # Elixir packaging uses cmake -E + elixirc (no shell). Add targets only when
+    # configure found elixirc (ELIXIRC_PATH in CMakeCache).
+    $elixircCache = Select-String -Path (Join-Path $buildPath "CMakeCache.txt") -Pattern '^ELIXIRC_PATH:FILEPATH=(.+)$' -ErrorAction SilentlyContinue
+    $haveElixir = $false
+    if ($elixircCache -and $elixircCache.Matches[0].Groups[1].Value -notmatch 'NOTFOUND|^$') {
+        $haveElixir = $true
+        $buildTargets += @("Tests", "HelloWorld")
+        Write-Host "Elixir enabled: ELIXIRC_PATH=$($elixircCache.Matches[0].Groups[1].Value)"
+    } else {
+        Write-Host "Elixir not configured (no ELIXIRC_PATH); skipping Tests/HelloWorld targets" -ForegroundColor Yellow
+    }
 }
 & cmake --build $buildPath @buildTargets
 if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
@@ -222,6 +233,12 @@ if (-not $SkipTests) {
     # Smoke: host-runnable examples (required for full MVP builds)
     $atomvmlib = Get-ChildItem $buildPath -Recurse -Filter "atomvmlib.avm" -ErrorAction SilentlyContinue | Select-Object -First 1
     $smokeExamples = @("hello_world", "logging_example", "code_lock")
+    if (Test-Path (Join-Path $buildPath "examples\elixir\HelloWorld.avm")) {
+        $smokeExamples += "HelloWorld"
+    } else {
+        $hw = Get-ChildItem $buildPath -Recurse -Filter "HelloWorld.avm" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($hw) { $smokeExamples += "HelloWorld" }
+    }
     if ($atomvmlib) {
         foreach ($name in $smokeExamples) {
             $avm = Get-ChildItem $buildPath -Recurse -Filter "$name.avm" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -355,6 +372,10 @@ if (-not $SkipTests) {
             @{ Name = "test_estdlib"; Soft = $false },
             @{ Name = "test_eavmlib"; Soft = $false }
         )
+        # Elixir suite packs as Tests.avm when elixirc was available at configure.
+        if (Get-ChildItem $buildPath -Recurse -Filter "Tests.avm" -ErrorAction SilentlyContinue | Select-Object -First 1) {
+            $libSuites += @{ Name = "Tests"; Soft = $false }
+        }
         foreach ($suite in $libSuites) {
             $avm = Get-ChildItem $buildPath -Recurse -Filter "$($suite.Name).avm" -ErrorAction SilentlyContinue | Select-Object -First 1
             if (-not $avm) {

@@ -18,21 +18,21 @@
 # SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
 #
 
-if (NOT DEFINED Elixir_FOUND)
-    # Elixir lib build currently uses POSIX shell helpers (mkdir -p, sh -c, mv).
-    # Skip on Windows host MVP; Erlang/OTP alone is enough for atomvmlib + hello_world.
-    if (WIN32)
-        message(STATUS "Skipping Elixir on Windows (POSIX-only elixirc packaging helpers)")
-        set(Elixir_FOUND FALSE)
+if(NOT DEFINED Elixir_FOUND)
+    # Prefer the Windows launcher; the extensionless elixirc is a POSIX sh script.
+    if(WIN32)
+        find_program(ELIXIRC_PATH NAMES elixirc.bat elixirc)
     else()
-        find_program(ELIXIRC_PATH elixirc)
+        find_program(ELIXIRC_PATH NAMES elixirc)
+    endif()
 
-        if (ELIXIRC_PATH)
-            message("Found Elixir")
-            set(Elixir_FOUND TRUE)
-        elseif(Elixir_FIND_REQUIRED)
-            message(FATAL_ERROR "Elixir compiler not found")
-            set(Elixir_FOUND FALSE)
+    if(ELIXIRC_PATH)
+        message(STATUS "Found Elixir: ${ELIXIRC_PATH}")
+        set(Elixir_FOUND TRUE)
+    else()
+        set(Elixir_FOUND FALSE)
+        if(Elixir_FIND_REQUIRED)
+            message(FATAL_ERROR "Elixir compiler (elixirc) not found")
         endif()
     endif()
 endif()
