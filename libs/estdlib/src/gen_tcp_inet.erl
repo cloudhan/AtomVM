@@ -36,7 +36,9 @@
     | {timeout, timeout()}
     | list
     | binary
-    | {binary, boolean()}.
+    | {binary, boolean()}
+    | inet
+    | inet6.
 
 -type listen_option() :: option().
 -type connect_option() :: option().
@@ -61,15 +63,26 @@ connect({_A, _B, _C, _D} = Address, Port, Params0) ->
         end,
     Socket = open_port({spawn, "socket"}, []),
     Params = merge(Params0, ?DEFAULT_PARAMS),
-    connect(Socket, normalize_address(Address0), Port, Params);
+    connect(Socket, normalize_address(Address0), Port, with_domain(Params));
+connect({_A, _B, _C, _D, _E, _F, _G, _H} = Address, Port, Params0) ->
+    Address0 =
+        case is_valid_ip_range(Address) of
+            true ->
+                Address;
+            false ->
+                error(badarg)
+        end,
+    Socket = open_port({spawn, "socket"}, []),
+    Params = merge([inet6 | Params0], ?DEFAULT_PARAMS),
+    connect(Socket, normalize_address(Address0), Port, with_domain(Params));
 connect(Address, Port, Params0) when is_atom(Address) ->
     Socket = open_port({spawn, "socket"}, []),
     Params = merge(Params0, ?DEFAULT_PARAMS),
-    connect(Socket, normalize_address(Address), Port, Params);
+    connect(Socket, normalize_address(Address), Port, with_domain(Params));
 connect(Address, Port, Params0) when is_list(Address) ->
     Socket = open_port({spawn, "socket"}, []),
     Params = merge(Params0, ?DEFAULT_PARAMS),
-    connect(Socket, Address, Port, Params);
+    connect(Socket, Address, Port, with_domain(Params));
 connect(_Address, _Port, _Params) ->
     error(badarg).
 
@@ -109,7 +122,7 @@ listen(Port, Options) ->
         {controlling_process, self()},
         {port, Port},
         {backlog, 5}
-        | Params
+        | with_domain(Params)
     ],
     case call(Socket, {init, InitParams}) of
         ok ->
@@ -224,9 +237,21 @@ normalize_address({A, B, C, D}) when
         integer_to_list(B) ++
         "." ++
         integer_to_list(C) ++
-        "." ++ integer_to_list(D).
+        "." ++ integer_to_list(D);
+normalize_address({_A, _B, _C, _D, _E, _F, _G, _H} = Addr) ->
+    case inet:ntoa(Addr) of
+        Str when is_list(Str) -> Str;
+        {error, einval} -> error(badarg)
+    end.
 
-%% TODO IPv6
+%% @private Map bare inet/inet6 option atoms to {domain, ...} for the C driver.
+with_domain(Params) ->
+    case lists:member(inet6, Params) of
+        true ->
+            [{domain, inet6} | lists:filter(fun(X) -> X =/= inet6 andalso X =/= inet end, Params)];
+        false ->
+            [{domain, inet} | lists:filter(fun(X) -> X =/= inet end, Params)]
+    end.
 
 %% @private
 is_valid_ip_range({A, B, C, D}) when
@@ -234,6 +259,17 @@ is_valid_ip_range({A, B, C, D}) when
         is_integer(B) andalso B >= 0 andalso B < 256 andalso
         is_integer(C) andalso C >= 0 andalso C < 256 andalso
         is_integer(D) andalso D >= 0 andalso D < 256
+->
+    true;
+is_valid_ip_range({A, B, C, D, E, F, G, H}) when
+    is_integer(A) andalso A >= 0 andalso A =< 65535 andalso
+        is_integer(B) andalso B >= 0 andalso B =< 65535 andalso
+        is_integer(C) andalso C >= 0 andalso C =< 65535 andalso
+        is_integer(D) andalso D >= 0 andalso D =< 65535 andalso
+        is_integer(E) andalso E >= 0 andalso E =< 65535 andalso
+        is_integer(F) andalso F >= 0 andalso F =< 65535 andalso
+        is_integer(G) andalso G >= 0 andalso G =< 65535 andalso
+        is_integer(H) andalso H >= 0 andalso H =< 65535
 ->
     true;
 is_valid_ip_range(_Address) ->

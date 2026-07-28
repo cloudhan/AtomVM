@@ -48,6 +48,8 @@
     | list
     | binary
     | {binary, boolean()}
+    | inet
+    | inet6
     | {ifaddr, inet:ip_address()}.
 
 -define(DEFAULT_OPTIONS, #{
@@ -66,16 +68,17 @@ open(Port) ->
     {ok, inet:socket()} | {error, Reason :: reason()}.
 open(Port, Options) ->
     ControllingProcess = self(),
-    case socket:open(inet, dgram, udp) of
+    Family = select_family(Options),
+    case socket:open(Family, dgram, udp) of
         {ok, Socket} ->
             EffectiveOptions = maps:merge(?DEFAULT_OPTIONS, proplist_to_map(Options)),
             Addr = maps:get(ifaddr, EffectiveOptions, any),
             %% Harmless on all platforms; needed for rapid re-bind on Windows.
             _ = socket:setopt(Socket, {socket, reuseaddr}, true),
-            case socket:bind(Socket, #{family => inet, addr => Addr, port => Port}) of
+            case socket:bind(Socket, #{family => Family, addr => Addr, port => Port}) of
                 ok ->
                     gen_server:start_link(
-                        ?MODULE, {Socket, ControllingProcess, EffectiveOptions}, []
+                        ?MODULE, {Socket, ControllingProcess, EffectiveOptions#{family => Family}}, []
                     );
                 BindError ->
                     socket:close(Socket),
@@ -173,8 +176,9 @@ init({Socket, ControllingProcess, Options}) ->
 
 %% @hidden
 handle_call({sendto, Address, Port, Packet}, _From, State) ->
+    Family = maps:get(family, State#state.options, inet),
     Dest = #{
-        family => inet,
+        family => Family,
         port => Port,
         addr => Address
     },
@@ -290,6 +294,13 @@ terminate(Reason, State) ->
 %%
 %% Internal operations
 %%
+
+%% @private
+select_family(Options) ->
+    case lists:member(inet6, Options) of
+        true -> inet6;
+        false -> inet
+    end.
 
 %% @private
 proplist_to_map(PropList) ->

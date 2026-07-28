@@ -31,7 +31,43 @@ test() ->
     ok = test_connect_parameters(),
     ok = test_connect_bad_address(),
     ok = test_tcp_double_close(),
+    ok = test_inet6_loopback(),
     ok.
+
+%% IPv6 loopback TCP via both backends when the host supports inet6.
+test_inet6_loopback() ->
+    case try_inet6_listen() of
+        skip ->
+            ok;
+        {ok, ListenSocket, Port} ->
+            spawn(fun() ->
+                case gen_tcp:accept(ListenSocket, 5000) of
+                    {ok, Server} ->
+                        {ok, Bin} = gen_tcp:recv(Server, 0, 5000),
+                        ok = gen_tcp:send(Server, Bin),
+                        gen_tcp:close(Server);
+                    _ ->
+                        ok
+                end
+            end),
+            {ok, Client} = gen_tcp:connect({0, 0, 0, 0, 0, 0, 0, 1}, Port, [
+                inet6, binary, {active, false}
+            ]),
+            ok = gen_tcp:send(Client, <<"v6">>),
+            {ok, <<"v6">>} = gen_tcp:recv(Client, 0, 5000),
+            ok = gen_tcp:close(Client),
+            ok = gen_tcp:close(ListenSocket),
+            ok
+    end.
+
+try_inet6_listen() ->
+    case gen_tcp:listen(0, [inet6, binary, {active, false}]) of
+        {ok, ListenSocket} ->
+            {ok, {_Addr, Port}} = inet:sockname(ListenSocket),
+            {ok, ListenSocket, Port};
+        {error, _} ->
+            skip
+    end.
 
 test_echo_server() ->
     test_echo_server(false).

@@ -24,6 +24,7 @@
 
 test() ->
     ok = test_echo(),
+    ok = test_echo_inet6(),
     ok = test_buf_size(),
     ok = test_timeout(),
     ok = test_nowait(),
@@ -136,6 +137,30 @@ test_echo() ->
 
     ok = socket:close(Socket),
     ok = stop_echo_server(EchoServer).
+
+test_echo_inet6() ->
+    case socket:open(inet6, dgram, udp) of
+        {ok, Server} ->
+            case socket:bind(Server, #{family => inet6, addr => loopback, port => 0}) of
+                ok ->
+                    {ok, #{port := Port}} = socket:sockname(Server),
+                    {ok, Client} = socket:open(inet6, dgram, udp),
+                    ok = socket:bind(Client, #{family => inet6, addr => loopback, port => 0}),
+                    Dest = #{family => inet6, addr => {0, 0, 0, 0, 0, 0, 0, 1}, port => Port},
+                    ok = socket:sendto(Client, <<"ping6">>, Dest),
+                    {ok, {#{addr := Peer, port := _P}, <<"ping6">>}} =
+                        socket:recvfrom(Server, 0, 5000),
+                    {0, 0, 0, 0, 0, 0, 0, 1} = Peer,
+                    ok = socket:close(Client),
+                    ok = socket:close(Server),
+                    ok;
+                {error, _} ->
+                    ok = socket:close(Server),
+                    ok
+            end;
+        {error, _} ->
+            ok
+    end.
 
 test_buf_size() ->
     Port = 44405,

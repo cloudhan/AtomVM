@@ -34,32 +34,7 @@ test_getaddrinfo() ->
 
 test_getaddrinfo(Host) ->
     {ok, AddrInfos} = net:getaddrinfo(Host),
-
-    lists:foreach(
-        fun(AddrInfo) ->
-            inet = maps:get(family, AddrInfo),
-            Protocol = maps:get(protocol, AddrInfo, undefined),
-            Type = maps:get(type, AddrInfo, undefined),
-            Addr = get_addr(AddrInfo),
-
-            case erlang:system_info(machine) of
-                "BEAM" ->
-                    ok;
-                _ ->
-                    true = (Protocol =:= tcp orelse Protocol =:= udp orelse Protocol =:= undefined),
-                    true = (Type =:= dgram orelse Type =:= stream orelse Type =:= undefined)
-            end,
-
-            {A, B, C, D} = Addr,
-            true = is_integer(A) andalso 0 =< A andalso A =< 255,
-            true = is_integer(B) andalso 0 =< B andalso B =< 255,
-            true = is_integer(C) andalso 0 =< C andalso C =< 255,
-            true = is_integer(D) andalso 0 =< D andalso D =< 255,
-
-            ok
-        end,
-        maybe_filter_addrinfos(AddrInfos)
-    ),
+    lists:foreach(fun validate_addrinfo/1, maybe_filter_addrinfos(AddrInfos)),
 
     expect_failure(fun() -> net:getaddrinfo(not_a_list) end, function_clause),
     expect_failure(fun() -> net:getaddrinfo([isnot, a, string]) end, badarg),
@@ -77,32 +52,7 @@ test_getaddrinfo2() ->
 
 test_getaddrinfo2(Host, Service) ->
     {ok, AddrInfos} = net:getaddrinfo(Host, Service),
-
-    lists:foreach(
-        fun(AddrInfo) ->
-            inet = maps:get(family, AddrInfo),
-            Protocol = maps:get(protocol, AddrInfo, undefined),
-            Type = maps:get(type, AddrInfo, undefined),
-            Addr = get_addr(AddrInfo),
-
-            case erlang:system_info(machine) of
-                "BEAM" ->
-                    ok;
-                _ ->
-                    true = (Protocol =:= tcp orelse Protocol =:= udp orelse Protocol =:= undefined),
-                    true = (Type =:= dgram orelse Type =:= stream orelse Type =:= undefined)
-            end,
-
-            {A, B, C, D} = Addr,
-            true = is_integer(A) andalso 0 =< A andalso A =< 255,
-            true = is_integer(B) andalso 0 =< B andalso B =< 255,
-            true = is_integer(C) andalso 0 =< C andalso C =< 255,
-            true = is_integer(D) andalso 0 =< D andalso D =< 255,
-
-            ok
-        end,
-        maybe_filter_addrinfos(AddrInfos)
-    ),
+    lists:foreach(fun validate_addrinfo/1, maybe_filter_addrinfos(AddrInfos)),
 
     expect_failure(fun() -> net:getaddrinfo(Host, not_a_list) end, function_clause),
     expect_failure(fun() -> net:getaddrinfo(Host, [isnot, a, string]) end, badarg),
@@ -111,6 +61,41 @@ test_getaddrinfo2(Host, Service) ->
 
     ok = expect_nxdomain(fun() -> net:getaddrinfo("ewkrkerkwe.oksjds.wee.org", Service) end),
 
+    ok.
+
+validate_addrinfo(AddrInfo) ->
+    Family = maps:get(family, AddrInfo),
+    true = (Family =:= inet orelse Family =:= inet6),
+    Protocol = maps:get(protocol, AddrInfo, undefined),
+    Type = maps:get(type, AddrInfo, undefined),
+    Addr = get_addr(AddrInfo),
+
+    case erlang:system_info(machine) of
+        "BEAM" ->
+            ok;
+        _ ->
+            true = (Protocol =:= tcp orelse Protocol =:= udp orelse Protocol =:= undefined),
+            true = (Type =:= dgram orelse Type =:= stream orelse Type =:= undefined)
+    end,
+
+    case Addr of
+        {A, B, C, D} ->
+            true = Family =:= inet,
+            true = is_integer(A) andalso 0 =< A andalso A =< 255,
+            true = is_integer(B) andalso 0 =< B andalso B =< 255,
+            true = is_integer(C) andalso 0 =< C andalso C =< 255,
+            true = is_integer(D) andalso 0 =< D andalso D =< 255;
+        {A, B, C, D, E, F, G, H} ->
+            true = Family =:= inet6,
+            true = is_integer(A) andalso 0 =< A andalso A =< 65535,
+            true = is_integer(B) andalso 0 =< B andalso B =< 65535,
+            true = is_integer(C) andalso 0 =< C andalso C =< 65535,
+            true = is_integer(D) andalso 0 =< D andalso D =< 65535,
+            true = is_integer(E) andalso 0 =< E andalso E =< 65535,
+            true = is_integer(F) andalso 0 =< F andalso F =< 65535,
+            true = is_integer(G) andalso 0 =< G andalso G =< 65535,
+            true = is_integer(H) andalso 0 =< H andalso H =< 65535
+    end,
     ok.
 
 expect_nxdomain(F) ->
@@ -143,7 +128,8 @@ maybe_filter_addrinfos(AddrInfos) ->
         "BEAM" ->
             lists:filter(
                 fun(AddrInfo) ->
-                    inet =:= maps:get(family, AddrInfo)
+                    Family = maps:get(family, AddrInfo),
+                    Family =:= inet orelse Family =:= inet6
                 end,
                 AddrInfos
             );

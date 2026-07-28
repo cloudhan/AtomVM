@@ -49,7 +49,10 @@
     | {buffer, pos_integer()}
     | {timeout, timeout()}
     | list
-    | binary.
+    | binary
+    | inet
+    | inet6
+    | {ifaddr, inet:ip_address()}.
 
 -type listen_option() :: option().
 -type connect_option() :: option().
@@ -70,12 +73,13 @@
 %% @hidden
 connect(Address, Port, Options) ->
     ControllingProcess = self(),
-    case socket:open(inet, stream, tcp) of
+    Family = select_family(Options),
+    case socket:open(Family, stream, tcp) of
         {ok, Socket} ->
-            case inet:getaddr(Address, inet) of
+            case inet:getaddr(Address, Family) of
                 {ok, Address0} ->
                     case
-                        socket:connect(Socket, #{family => inet, addr => Address0, port => Port})
+                        socket:connect(Socket, #{family => Family, addr => Address0, port => Port})
                     of
                         ok ->
                             EffectiveOptions = maps:merge(
@@ -118,7 +122,8 @@ recv(Socket, Length, Timeout) ->
     {ok, ListeningSocket :: inet:socket()} | {error, Reason :: reason()}.
 listen(Port, Options) ->
     ControllingProcess = self(),
-    case socket:open(inet, stream, tcp) of
+    Family = select_family(Options),
+    case socket:open(Family, stream, tcp) of
         {ok, Socket} ->
             EffectiveOptions = maps:merge(
                 ?DEFAULT_OPTIONS, proplist_to_map(Options)
@@ -126,7 +131,7 @@ listen(Port, Options) ->
             Addr = maps:get(ifaddr, EffectiveOptions, any),
             %% Harmless on all platforms; needed for rapid re-bind on Windows.
             _ = socket:setopt(Socket, {socket, reuseaddr}, true),
-            case socket:bind(Socket, #{family => inet, addr => Addr, port => Port}) of
+            case socket:bind(Socket, #{family => Family, addr => Addr, port => Port}) of
                 ok ->
                     case socket:listen(Socket) of
                         ok ->
@@ -436,6 +441,13 @@ terminate(Reason, State) ->
 %%
 %% Internal operations
 %%
+
+%% @private
+select_family(Options) ->
+    case lists:member(inet6, Options) of
+        true -> inet6;
+        false -> inet
+    end.
 
 %% @private
 proplist_to_map(PropList) ->

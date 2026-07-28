@@ -34,6 +34,7 @@ X(STA_GOT_IP_ATOM, "\xA", "sta_got_ip")
 X(STA_CONNECTED_ATOM, "\xD", "sta_connected")
 
 X(ADDRESS_ATOM, "\x7", "address")
+X(DOMAIN_ATOM, "\x6", "domain")
 X(CONTROLLING_PROCESS_ATOM, "\x13", "controlling_process")
 X(ACTIVE_ATOM, "\x6", "active")
 X(BUFFER_ATOM, "\x6", "buffer")

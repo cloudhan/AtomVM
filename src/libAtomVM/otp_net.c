@@ -118,7 +118,7 @@ static term eai_errno_to_term(int err, GlobalContext *glb)
  * @details This function is called in a loop to create optimized maps that
  * share keys.
  */
-static term make_getaddrinfo_result(term *keys, int ai_protocol, int ai_socktype, term inner_addr, GlobalContext *global, Heap *heap)
+static term make_getaddrinfo_result(term *keys, int ai_protocol, int ai_socktype, term family, term inner_addr, GlobalContext *global, Heap *heap)
 {
     term result_map;
     if (term_is_invalid_term(*keys)) {
@@ -127,9 +127,7 @@ static term make_getaddrinfo_result(term *keys, int ai_protocol, int ai_socktype
         result_map = term_alloc_map_maybe_shared(5, *keys, heap);
     }
 
-    // in the current implementation, this will always be `inet`
     term family_atom = globalcontext_make_atom(global, ATOM_STR("\x6", "family"));
-    term family = globalcontext_make_atom(global, ATOM_STR("\x4", "inet"));
     term_set_map_assoc(result_map, 0, family_atom, family);
 
     term protocol_atom = globalcontext_make_atom(global, ATOM_STR("\x8", "protocol"));
@@ -206,10 +204,10 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
 #endif
     TRACE("port: %zu\n", port);
 
-    // for now, we are only supporting IPv4 addresses
+    // Dual-stack: return both IPv4 and IPv6 results when the OS provides them.
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = PF_INET;
+    hints.ai_family = AF_UNSPEC;
 
     struct addrinfo *host_info;
     int err = getaddrinfo(host_str, service_str, &hints, &host_info);
@@ -247,9 +245,9 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
     //      type -> Type :: atom()
     //      address, addr =>
     //          #{
-    //              addr => Address :: {0..255, 0..255, 0..255, 0..255},
+    //              addr => Address :: ip4_address() | ip6_address(),
     //              port => 0..65535,
-    //              family => inet
+    //              family => inet | inet6
     //          }
     // }]}
     // Note.  We might over-allocate for some more esoteric calls
@@ -258,12 +256,15 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
     size_t nb_results = 0;
     size_t requested_size = TUPLE_SIZE(2); // {ok, _}
     for (struct addrinfo *p = host_info; p != NULL; p = p->ai_next) {
+        if (p->ai_family != AF_INET && p->ai_family != AF_INET6) {
+            continue;
+        }
         // Each list item is:
         // 1 CONS
-        // 1 IPv4 address
+        // 1 IPv4 or IPv6 address (budget IPv6)
         // 1 map with 5 items (family, protocol, type, address, addr)
         // 1 map with 3 items (addr, port, family)
-        requested_size += CONS_SIZE + INET_ADDR4_TUPLE_SIZE;
+        requested_size += CONS_SIZE + INET_ADDR6_TUPLE_SIZE;
         // First result: regular maps
         // Subsequent results: shared maps
         if (nb_results) {
@@ -280,7 +281,12 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
             requested_size += CONS_SIZE + TERM_MAP_SHARED_SIZE(5) + TERM_MAP_SHARED_SIZE(3);
         }
     }
+    if (nb_results == 0) {
+        freeaddrinfo(host_info);
+        return term_nil();
+    }
     if (UNLIKELY(memory_ensure_free(ctx, requested_size) != MEMORY_GC_OK)) {
+        freeaddrinfo(host_info);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
 
@@ -288,8 +294,21 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
     term result_keys = term_invalid_term();
     term addrinfo_keys = term_invalid_term();
     term family_atom = globalcontext_make_atom(global, ATOM_STR("\x6", "family"));
-    term inet_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "inet"));
     for (struct addrinfo *p = host_info; p != NULL; p = p->ai_next) {
+        term family;
+        term address;
+        if (p->ai_family == AF_INET && p->ai_addrlen >= sizeof(struct sockaddr_in)) {
+            family = INET_ATOM;
+            address = inet_make_addr4(
+                ntohl(((struct sockaddr_in *) p->ai_addr)->sin_addr.s_addr), &ctx->heap);
+        } else if (p->ai_family == AF_INET6 && p->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+            family = INET6_ATOM;
+            address = inet_make_addr6(
+                ((struct sockaddr_in6 *) p->ai_addr)->sin6_addr.s6_addr, &ctx->heap);
+        } else {
+            continue;
+        }
+
         term addrinfo_map;
         if (term_is_invalid_term(addrinfo_keys)) {
             addrinfo_map = term_alloc_map(3, &ctx->heap);
@@ -298,9 +317,8 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
         }
         // The inner addr contains a family, port, and addr
         term addr_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "addr"));
-        term_set_map_assoc(addrinfo_map, 0, family_atom, inet_atom);
+        term_set_map_assoc(addrinfo_map, 0, family_atom, family);
         term_set_map_assoc(addrinfo_map, 1, PORT_ATOM, term_from_int(port));
-        term address = inet_make_addr4(ntohl(((struct sockaddr_in *) p->ai_addr)->sin_addr.s_addr), &ctx->heap);
         term_set_map_assoc(addrinfo_map, 2, addr_atom, address);
 
         if (term_is_invalid_term(addrinfo_keys)) {
@@ -308,12 +326,15 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
         }
 
         if (p->ai_protocol != 0 && p->ai_socktype != 0) {
-            term result_map = make_getaddrinfo_result(&result_keys, p->ai_protocol, p->ai_socktype, addrinfo_map, ctx->global, &ctx->heap);
+            term result_map = make_getaddrinfo_result(
+                &result_keys, p->ai_protocol, p->ai_socktype, family, addrinfo_map, ctx->global, &ctx->heap);
             infos = term_list_prepend(result_map, infos, &ctx->heap);
         } else {
-            term tcp_map = make_getaddrinfo_result(&result_keys, IPPROTO_TCP, SOCK_STREAM, addrinfo_map, ctx->global, &ctx->heap);
+            term tcp_map = make_getaddrinfo_result(
+                &result_keys, IPPROTO_TCP, SOCK_STREAM, family, addrinfo_map, ctx->global, &ctx->heap);
             infos = term_list_prepend(tcp_map, infos, &ctx->heap);
-            term udp_map = make_getaddrinfo_result(&result_keys, IPPROTO_UDP, SOCK_DGRAM, addrinfo_map, ctx->global, &ctx->heap);
+            term udp_map = make_getaddrinfo_result(
+                &result_keys, IPPROTO_UDP, SOCK_DGRAM, family, addrinfo_map, ctx->global, &ctx->heap);
             infos = term_list_prepend(udp_map, infos, &ctx->heap);
         }
     }

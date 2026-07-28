@@ -55,16 +55,23 @@
 ]).
 
 -opaque socket() :: {reference(), any()}.
--type domain() :: inet.
+-type domain() :: inet | inet6.
 -type type() :: stream | dgram.
 -type protocol() :: tcp | udp.
--type sockaddr() :: sockaddr_in().
+-type sockaddr() :: sockaddr_in() | sockaddr_in6().
 -type sockaddr_in() :: #{
     family := inet,
     port := port_number(),
     addr := any | loopback | in_addr()
 }.
+-type sockaddr_in6() :: #{
+    family := inet6,
+    port := port_number(),
+    addr := any | loopback | in6_addr()
+}.
 -type in_addr() :: {0..255, 0..255, 0..255, 0..255}.
+-type in6_addr() ::
+    {0..65535, 0..65535, 0..65535, 0..65535, 0..65535, 0..65535, 0..65535, 0..65535}.
 -type port_number() :: 0..65535.
 -type ip_mreq() :: #{multiaddr := in_addr(), interface := in_addr()}.
 
@@ -80,7 +87,9 @@
     protocol/0,
     sockaddr/0,
     sockaddr_in/0,
+    sockaddr_in6/0,
     in_addr/0,
+    in6_addr/0,
     port_number/0,
     socket_option/0,
     ip_mreq/0
