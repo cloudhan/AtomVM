@@ -87,10 +87,13 @@ static bool event_listener_is_event(EventListener *listener, listener_event_t ev
 
 static bool win32_iocp_ops_pending(struct GenericWin32PlatformData *platform)
 {
-    return !list_is_empty(&platform->pending_ops);
+    SMP_MUTEX_LOCK(platform->iocp_mutex);
+    bool pending = !list_is_empty(&platform->pending_ops);
+    SMP_MUTEX_UNLOCK(platform->iocp_mutex);
+    return pending;
 }
 
-static bool win32_iocp_socket_is_associated(struct GenericWin32PlatformData *platform, SOCKET s)
+static bool win32_iocp_socket_is_associated_unlocked(struct GenericWin32PlatformData *platform, SOCKET s)
 {
     for (size_t i = 0; i < platform->iocp_sockets_count; i++) {
         if (platform->iocp_sockets[i] == s) {
@@ -103,37 +106,45 @@ static bool win32_iocp_socket_is_associated(struct GenericWin32PlatformData *pla
 bool win32_iocp_associate_socket(GlobalContext *glb, SOCKET s)
 {
     struct GenericWin32PlatformData *platform = glb->platform_data;
-    if (win32_iocp_socket_is_associated(platform, s)) {
+    SMP_MUTEX_LOCK(platform->iocp_mutex);
+    if (win32_iocp_socket_is_associated_unlocked(platform, s)) {
+        SMP_MUTEX_UNLOCK(platform->iocp_mutex);
         return true;
     }
+    /* Associate while holding the lock so two threads cannot double-associate. */
     HANDLE port = CreateIoCompletionPort((HANDLE) s, platform->iocp, (ULONG_PTR) s, 0);
     if (port == NULL) {
+        SMP_MUTEX_UNLOCK(platform->iocp_mutex);
         return false;
     }
     if (platform->iocp_sockets_count == platform->iocp_sockets_capacity) {
         size_t new_cap = platform->iocp_sockets_capacity ? platform->iocp_sockets_capacity * 2 : 8;
         SOCKET *grown = realloc(platform->iocp_sockets, new_cap * sizeof(SOCKET));
         if (IS_NULL_PTR(grown)) {
+            SMP_MUTEX_UNLOCK(platform->iocp_mutex);
             return false;
         }
         platform->iocp_sockets = grown;
         platform->iocp_sockets_capacity = new_cap;
     }
     platform->iocp_sockets[platform->iocp_sockets_count++] = s;
+    SMP_MUTEX_UNLOCK(platform->iocp_mutex);
     return true;
 }
 
 void win32_iocp_forget_socket(GlobalContext *glb, SOCKET s)
 {
     struct GenericWin32PlatformData *platform = glb->platform_data;
+    SMP_MUTEX_LOCK(platform->iocp_mutex);
     for (size_t i = 0; i < platform->iocp_sockets_count; i++) {
         if (platform->iocp_sockets[i] == s) {
             platform->iocp_sockets[i]
                 = platform->iocp_sockets[platform->iocp_sockets_count - 1];
             platform->iocp_sockets_count--;
-            return;
+            break;
         }
     }
+    SMP_MUTEX_UNLOCK(platform->iocp_mutex);
 }
 
 struct Win32IocpOp *win32_iocp_op_alloc(enum Win32IocpOpKind kind)
@@ -165,7 +176,9 @@ void win32_iocp_op_free(struct Win32IocpOp *op)
 void win32_iocp_op_track(GlobalContext *glb, struct Win32IocpOp *op)
 {
     struct GenericWin32PlatformData *platform = glb->platform_data;
+    SMP_MUTEX_LOCK(platform->iocp_mutex);
     list_append(&platform->pending_ops, &op->list_head);
+    SMP_MUTEX_UNLOCK(platform->iocp_mutex);
 }
 
 void win32_iocp_cancel_socket_ops(GlobalContext *glb, SOCKET s)
@@ -173,6 +186,7 @@ void win32_iocp_cancel_socket_ops(GlobalContext *glb, SOCKET s)
     struct GenericWin32PlatformData *platform = glb->platform_data;
     struct ListHead *item;
     bool any = false;
+    SMP_MUTEX_LOCK(platform->iocp_mutex);
     LIST_FOR_EACH (item, &platform->pending_ops) {
         struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
         if (op->kind != Win32IocpOpWake && op->socket == s && !op->cancelled) {
@@ -180,6 +194,7 @@ void win32_iocp_cancel_socket_ops(GlobalContext *glb, SOCKET s)
             any = true;
         }
     }
+    SMP_MUTEX_UNLOCK(platform->iocp_mutex);
     /* Ask Winsock to complete in-flight ops; matching GQCS frees them. */
     if (any) {
         CancelIoEx((HANDLE) s, NULL);
@@ -202,7 +217,9 @@ static bool win32_iocp_drain_one(GlobalContext *glb, struct GenericWin32Platform
     UNUSED(key);
 
     struct Win32IocpOp *op = CONTAINER_OF(ov, struct Win32IocpOp, overlapped);
+    SMP_MUTEX_LOCK(platform->iocp_mutex);
     list_remove(&op->list_head);
+    SMP_MUTEX_UNLOCK(platform->iocp_mutex);
 
     switch (op->kind) {
         case Win32IocpOpWake:
@@ -258,6 +275,13 @@ void sys_init_platform(GlobalContext *glb)
     }
     memset(platform, 0, sizeof(*platform));
     list_init(&platform->pending_ops);
+#ifndef AVM_NO_SMP
+    platform->iocp_mutex = smp_mutex_create();
+    if (IS_NULL_PTR(platform->iocp_mutex)) {
+        free(platform);
+        AVM_ABORT();
+    }
+#endif
 
     LARGE_INTEGER freq;
     if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0) {
@@ -324,26 +348,33 @@ void sys_free_platform(GlobalContext *glb)
 #endif
     /* Drain posted wake/listener ops before closing the port. */
     struct ListHead *item;
+    SMP_MUTEX_LOCK(platform->iocp_mutex);
     LIST_FOR_EACH (item, &platform->pending_ops) {
         struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
         op->cancelled = true;
     }
+    SMP_MUTEX_UNLOCK(platform->iocp_mutex);
     for (int i = 0; i < 64 && win32_iocp_ops_pending(platform); i++) {
         if (!win32_iocp_drain_one(glb, platform, 10)) {
             break;
         }
     }
     struct ListHead *tmp;
+    SMP_MUTEX_LOCK(platform->iocp_mutex);
     MUTABLE_LIST_FOR_EACH (item, tmp, &platform->pending_ops) {
         struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
         list_remove(&op->list_head);
         win32_iocp_op_free(op);
     }
+    SMP_MUTEX_UNLOCK(platform->iocp_mutex);
     if (platform->iocp) {
         CloseHandle(platform->iocp);
     }
     free(platform->iocp_sockets);
     free(platform->poll_fds);
+#ifndef AVM_NO_SMP
+    smp_mutex_destroy(platform->iocp_mutex);
+#endif
     free(platform);
     glb->platform_data = NULL;
 }
@@ -422,9 +453,20 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
     size_t select_poll_count = listener_base;
 
     bool have_poll = poll_index > 0;
-    bool have_iocp = win32_iocp_ops_pending(platform);
+    /*
+     * With SMP/task-driver, sys_signal posts a wake packet on the IOCP port.
+     * Always treat the hub as waitable so we never Sleep/WSAPoll forever
+     * without a way for PostQueuedCompletionStatus to interrupt.
+     */
+#if !defined(AVM_NO_SMP) || defined(AVM_TASK_DRIVER_ENABLED)
+    const bool iocp_can_wake = true;
+#else
+    const bool iocp_can_wake = false;
+#endif
+    bool have_iocp = win32_iocp_ops_pending(platform) || iocp_can_wake;
 
     if (!have_iocp && !have_poll) {
+        /* Single-scheduler only: no concurrent sys_signal. */
         if (timeout_ms == SYS_POLL_EVENTS_DO_NOT_WAIT) {
             return;
         }
@@ -481,8 +523,6 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
             return;
         }
 
-        have_iocp = win32_iocp_ops_pending(platform);
-
         /* Do not sleep past the next passive op deadline. */
         uint64_t to_deadline = socket_driver_ms_to_next_deadline(glb);
         if (to_deadline != UINT64_MAX) {
@@ -492,7 +532,8 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
             }
         }
 
-        if (have_poll && !have_iocp) {
+        /* Poll-only (no SMP wake): may block on WSAPoll alone. */
+        if (have_poll && !iocp_can_wake && !win32_iocp_ops_pending(platform)) {
             INT to = (remaining == INFINITE) ? -1 : (INT) remaining;
             int nready = WSAPoll(platform->poll_fds, (ULONG) poll_index, to);
             if (nready <= 0) {
@@ -519,7 +560,8 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
             return;
         }
 
-        if (have_iocp && !have_poll) {
+        if (!have_poll) {
+            /* IOCP-only (or SMP idle wake): GQCS is interruptible via PQCS. */
             if (!win32_iocp_drain_one(glb, platform, remaining)) {
                 if (socket_driver_check_timeouts(glb)) {
                     win32_iocp_drain_all_ready(glb, platform);
@@ -626,9 +668,13 @@ void sys_signal(GlobalContext *glb)
     }
     op->kind = Win32IocpOpWake;
     op->cancelled = false;
+    SMP_MUTEX_LOCK(platform->iocp_mutex);
     list_append(&platform->pending_ops, &op->list_head);
+    SMP_MUTEX_UNLOCK(platform->iocp_mutex);
     if (!PostQueuedCompletionStatus(platform->iocp, 0, 0, &op->overlapped)) {
+        SMP_MUTEX_LOCK(platform->iocp_mutex);
         list_remove(&op->list_head);
+        SMP_MUTEX_UNLOCK(platform->iocp_mutex);
         win32_iocp_op_free(op);
     }
 }

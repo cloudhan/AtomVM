@@ -77,6 +77,11 @@ if (NOT DEFINED AVM_SYSTEM_ARCHITECTURE_STRING OR "${AVM_SYSTEM_ARCHITECTURE_STR
     endif()
 endif()
 
+# Interlocked-based atomics for SMP (MSVC lacks stock C11 stdatomic).
+set(HAVE_PLATFORM_ATOMIC_H ON)
+# Make platform_atomic.h visible while configuring/building libAtomVM.
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/lib)
+
 add_subdirectory(../../libAtomVM libAtomVM)
 # sys/socket.h probes fail on MSVC; enable OTP_SOCKET_BSD via Winsock instead.
 target_compile_definitions(libAtomVM PUBLIC HAVE_SOCKET HAVE_SELECT)
@@ -84,6 +89,8 @@ target_compile_definitions(libAtomVM PUBLIC HAVE_SOCKET HAVE_SELECT)
 target_compile_definitions(libAtomVM PUBLIC HAVE_PLATFORM_PROCESS)
 # posix_nifs includes <unistd.h>/<dirent.h> — provide MSVC shims.
 target_include_directories(libAtomVM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/lib/posix_compat)
+# Also expose platform_atomic.h / platform headers to libAtomVM consumers.
+target_include_directories(libAtomVM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/lib)
 target_link_libraries(AtomVM PRIVATE libAtomVM)
 
 set(

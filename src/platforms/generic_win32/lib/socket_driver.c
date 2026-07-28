@@ -1124,8 +1124,17 @@ bool socket_driver_check_timeouts(GlobalContext *glb)
 
     uint64_t now_ms = sys_monotonic_time_u64_to_ms(sys_monotonic_time_u64());
     bool any = false;
+    /* Snapshot timed-out ops under the lock; reply/CancelIoEx outside. */
+    enum { kMaxTimeoutBatch = 32 };
+    struct Win32IocpOp *timed_out[kMaxTimeoutBatch];
+    size_t n_timed = 0;
+
+    SMP_MUTEX_LOCK(platform->iocp_mutex);
     struct ListHead *item;
     LIST_FOR_EACH (item, &platform->pending_ops) {
+        if (n_timed >= kMaxTimeoutBatch) {
+            break;
+        }
         struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
         if (op->cancelled || op->active || op->deadline_ms == 0 || now_ms < op->deadline_ms) {
             continue;
@@ -1134,9 +1143,14 @@ bool socket_driver_check_timeouts(GlobalContext *glb)
             && op->kind != Win32IocpOpDriverAccept) {
             continue;
         }
-
         /* Single reply wins: mark cancelled before CancelIoEx completion. */
         op->cancelled = true;
+        timed_out[n_timed++] = op;
+    }
+    SMP_MUTEX_UNLOCK(platform->iocp_mutex);
+
+    for (size_t i = 0; i < n_timed; i++) {
+        struct Win32IocpOp *op = timed_out[i];
         any = true;
 
         Context *ctx = globalcontext_get_process_lock(glb, op->process_id);
@@ -1171,6 +1185,7 @@ uint64_t socket_driver_ms_to_next_deadline(GlobalContext *glb)
 
     uint64_t now_ms = sys_monotonic_time_u64_to_ms(sys_monotonic_time_u64());
     uint64_t best = UINT64_MAX;
+    SMP_MUTEX_LOCK(platform->iocp_mutex);
     struct ListHead *item;
     LIST_FOR_EACH (item, &platform->pending_ops) {
         struct Win32IocpOp *op = GET_LIST_ENTRY(item, struct Win32IocpOp, list_head);
@@ -1182,6 +1197,7 @@ uint64_t socket_driver_ms_to_next_deadline(GlobalContext *glb)
             continue;
         }
         if (op->deadline_ms <= now_ms) {
+            SMP_MUTEX_UNLOCK(platform->iocp_mutex);
             return 0;
         }
         uint64_t delta = op->deadline_ms - now_ms;
@@ -1189,6 +1205,7 @@ uint64_t socket_driver_ms_to_next_deadline(GlobalContext *glb)
             best = delta;
         }
     }
+    SMP_MUTEX_UNLOCK(platform->iocp_mutex);
     return best;
 }
 

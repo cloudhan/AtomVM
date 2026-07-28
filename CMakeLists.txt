@@ -93,9 +93,10 @@ elseif(${CMAKE_SYSTEM_NAME} STREQUAL "Windows")
             "  cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release\n"
             "  cmake --build build")
     endif()
-    # MVP host: single-scheduler, no sockets/JIT. Full IOCP+SMP is a later phase.
-    set(AVM_DISABLE_SMP ON CACHE BOOL "Disable SMP." FORCE)
-    set(AVM_DISABLE_TASK_DRIVER ON CACHE BOOL "Disable task driver support." FORCE)
+    # Windows host: SMP + task driver enabled; JIT still deferred.
+    # Force OFF so reconfigure clears older MVP FORCE ON cache entries.
+    set(AVM_DISABLE_SMP OFF CACHE BOOL "Disable SMP." FORCE)
+    set(AVM_DISABLE_TASK_DRIVER OFF CACHE BOOL "Disable task driver support." FORCE)
     set(AVM_DISABLE_JIT ON CACHE BOOL "Disable just in time compilation." FORCE)
     add_subdirectory(src/platforms/generic_win32)
 else()

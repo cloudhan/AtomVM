@@ -39,6 +39,7 @@ set(SOURCE_FILES
     platform_defaultatoms.c
     platform_nifs.c
     socket_driver.c
+    smp.c
     sys.c
     win32_compat.c
     win32_posix.c
@@ -60,6 +61,11 @@ if(MSVC)
     target_compile_options(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC /W3)
     target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC _CRT_SECURE_NO_WARNINGS)
     target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_TZ_USE_SETENV_FALLBACK=1)
+endif()
+
+if (NOT AVM_DISABLE_SMP)
+    find_package(Threads REQUIRED)
+    target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC ${CMAKE_THREAD_LIBS_INIT})
 endif()
 
 # OTP_SOCKET_BSD / otp_net: Winsock provides socket, select, gethostname.

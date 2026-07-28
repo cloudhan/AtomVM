@@ -1132,6 +1132,12 @@ int int64_parse_ascii_buf(const char buf[], size_t buf_len, unsigned int base,
 void bzero(void *s, size_t n);
 struct tm *gmtime_r(const time_t *timer, struct tm *buf);
 struct tm *localtime_r(const time_t *timer, struct tm *buf);
+/**
+ * @brief Convert @p timer to local wall time in IANA zone @p tzstr on Windows.
+ * @details Maps a small set of IANA names to Windows Dynamic Time Zones.
+ * Returns NULL with errno=EINVAL for unknown zones.
+ */
+struct tm *win32_localtime_tz(const time_t *timer, struct tm *result, const char *tzstr);
 void *memmem(const void *haystack, size_t haystacklen, const void *needle, size_t needlelen);
 int setenv(const char *name, const char *value, int overwrite);
 int unsetenv(const char *name);

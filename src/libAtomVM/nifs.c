@@ -1978,6 +1978,19 @@ static struct tm *tzstr_localtime_r(
 
     struct tm *localtime;
 
+#if defined(_WIN32)
+    /*
+     * MSVC CRT does not honor IANA zone names via TZ. Use Windows Dynamic
+     * Time Zone conversion for named zones; system localtime for default.
+     */
+    if (tzstr) {
+        SMP_SPINLOCK_LOCK(&global->env_spinlock);
+        localtime = win32_localtime_tz(timer, result, tzstr);
+        SMP_SPINLOCK_UNLOCK(&global->env_spinlock);
+        return localtime;
+    }
+#endif
+
 #if !AVM_TZ_USE_SETENV_FALLBACK
     char *tz_env_entry = NULL;
     if (tzstr) {

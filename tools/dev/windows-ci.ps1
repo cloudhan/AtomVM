@@ -239,21 +239,14 @@ if (-not $SkipTests) {
         $testErlang = Join-Path $buildPath "tests\test-erlang.exe"
         if (Test-Path $testErlang) {
             Write-Host "==> test-erlang (AtomVM interpreter suite)" -ForegroundColor Cyan
-            # Intentional Windows MVP gaps only:
-            #   prime_smp — SMP disabled on Windows host
-            #   datetime  — IANA TZ names (Europe/Paris) need a TZ DB; CRT localtime does not
-            # (Sockets: Winsock2 MVP — test_binary_to_term / socket NIFs enabled)
-            $skip = @(
-                "prime_smp",
-                "datetime"
-            ) -join ","
-            & $testErlang -s $skip
+            # SMP + IANA TZ (mapped Dynamic Time Zones) enabled on Windows host.
+            & $testErlang
             $teExit = $LASTEXITCODE
             if ($teExit -eq 0) {
                 Write-Host "test-erlang: all executed modules OK" -ForegroundColor Green
             } else {
                 # Exit 1 = FAILED modules; negative / large = native crash (e.g. 0xC0000005).
-                throw "test-erlang failed with exit code $teExit (expected 0; intentional skips: $skip)"
+                throw "test-erlang failed with exit code $teExit (expected 0)"
             }
         } else {
             throw "test-erlang.exe missing"

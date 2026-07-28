@@ -35,12 +35,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "smp.h"
+
 #ifdef ATOMVM_HAS_MBEDTLS
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
-#ifndef AVM_NO_SMP
-#include "smp.h"
-#endif
 #endif
 
 #ifdef __cplusplus
@@ -129,13 +128,22 @@ struct GenericWin32PlatformData
     HANDLE iocp;
     struct ListHead pending_ops;
 
+#ifndef AVM_NO_SMP
+    /* Guards pending_ops and iocp_sockets (schedulers + DNS worker). */
+    Mutex *iocp_mutex;
+#endif
+
     /* Sockets associated with iocp (driver only). */
     SOCKET *iocp_sockets;
     size_t iocp_sockets_count;
     size_t iocp_sockets_capacity;
 
     /* Readiness plane (enif_select): rebuild when dirty (-1). */
+#ifndef AVM_NO_SMP
+    int ATOMIC select_events_poll_count;
+#else
     int select_events_poll_count;
+#endif
     WSAPOLLFD *poll_fds;
     size_t poll_fds_capacity;
 
