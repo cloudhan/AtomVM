@@ -291,7 +291,7 @@ static term init_udp_socket(Context *ctx, SocketDriverData *socket_data, term pa
 }
 
 /**
- * @brief Load ConnectEx once (thread-safe under single scheduler / Interlocked).
+ * @brief Load ConnectEx once (SMP-safe: Interlocked state machine).
  */
 static LPFN_CONNECTEX win32_get_connectex(SOCKET s)
 {
