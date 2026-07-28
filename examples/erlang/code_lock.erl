@@ -38,7 +38,8 @@ start() ->
     code_lock:button(2),
     code_lock:button(3),
     code_lock:button(4),
-    timer:sleep(30000),
+    %% Short settle so smoke/CI can exit; open state_timeout still re-locks later.
+    timer:sleep(100),
     ok.
 
 start(Code) ->
