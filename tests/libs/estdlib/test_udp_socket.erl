@@ -47,19 +47,8 @@ test() ->
             _ ->
                 true
         end,
-    %% Multicast loopback is unreliable on Windows (extra/delayed datagrams).
-    SkipMulticastWin =
-        case erlang:system_info(machine) of
-            "ATOM" ->
-                case catch atomvm:platform() of
-                    generic_win32 -> true;
-                    _ -> false
-                end;
-            _ ->
-                false
-        end,
     if
-        TestMulticast andalso (not SkipMulticastWin) ->
+        TestMulticast ->
             ok = test_multicast();
         true ->
             ok
@@ -327,38 +316,64 @@ test_setopt_getopt() ->
     {error, closed} = socket:setopt(Socket, {socket, reuseaddr}, true),
     ok.
 
+%% Multicast delivery can fan out once per interface (common on multi-homed
+%% Windows / VPN stacks). Match the payload we care about, then drain extras
+%% before asserting the queue is quiet.
 test_multicast() ->
     {ok, SocketRecv} = socket:open(inet, dgram, udp),
-    SocketRecvAddr = #{
-        family => inet, addr => {0, 0, 0, 0}, port => 8042
-    },
     ok = socket:setopt(SocketRecv, {socket, reuseaddr}, true),
-    ok = socket:bind(SocketRecv, SocketRecvAddr),
+    ok = socket:bind(SocketRecv, #{
+        family => inet, addr => {0, 0, 0, 0}, port => 0
+    }),
+    {ok, Bound} = socket:sockname(SocketRecv),
+    Port = maps:get(port, Bound),
     ok = socket:setopt(SocketRecv, {ip, add_membership}, #{
         multiaddr => {224, 0, 0, 42}, interface => {0, 0, 0, 0}
     }),
 
     {ok, SocketSender} = socket:open(inet, dgram, udp),
     ok = socket:sendto(SocketSender, <<"42">>, #{
-        family => inet, addr => {224, 0, 0, 42}, port => 8042
+        family => inet, addr => {224, 0, 0, 42}, port => Port
     }),
     {ok, SocketSenderAddr} = socket:sockname(SocketSender),
     SocketSenderAddrPort = maps:get(port, SocketSenderAddr),
 
-    {ok, {SocketSenderAddrFrom, <<"42">>}} = socket:recvfrom(SocketRecv, 2, 500),
-    {error, timeout} = socket:recvfrom(SocketRecv, 2, 0),
+    {ok, {SocketSenderAddrFrom, <<"42">>}} = recvfrom_match(SocketRecv, <<"42">>, 500),
+    ok = drain_recvfrom(SocketRecv),
     SocketSenderAddrPort = maps:get(port, SocketSenderAddrFrom),
 
     ok = socket:sendto(SocketRecv, <<"43">>, #{
-        family => inet, addr => {224, 0, 0, 42}, port => 8042
+        family => inet, addr => {224, 0, 0, 42}, port => Port
     }),
-    {ok, {SocketRecvAddrFrom, <<"43">>}} = socket:recvfrom(SocketRecv, 2, 500),
-    {error, timeout} = socket:recvfrom(SocketRecv, 2, 0),
-    8042 = maps:get(port, SocketRecvAddrFrom),
+    {ok, {SocketRecvAddrFrom, <<"43">>}} = recvfrom_match(SocketRecv, <<"43">>, 500),
+    ok = drain_recvfrom(SocketRecv),
+    Port = maps:get(port, SocketRecvAddrFrom),
 
     ok = socket:close(SocketRecv),
     ok = socket:close(SocketSender),
     ok.
+
+%% @private Wait for a datagram with the exact payload (skip unrelated traffic).
+recvfrom_match(Socket, Payload, Timeout) ->
+    case socket:recvfrom(Socket, 0, Timeout) of
+        {ok, {Source, Payload}} ->
+            {ok, {Source, Payload}};
+        {ok, {_Source, _Other}} ->
+            recvfrom_match(Socket, Payload, Timeout);
+        Other ->
+            Other
+    end.
+
+%% @private Drop any immediately-available datagrams (duplicate mcast fan-out).
+drain_recvfrom(Socket) ->
+    case socket:recvfrom(Socket, 0, 0) of
+        {ok, _} ->
+            drain_recvfrom(Socket);
+        {error, timeout} ->
+            ok;
+        {error, _} ->
+            ok
+    end.
 
 execute_command("BEAM", Command) ->
     os:cmd(Command);

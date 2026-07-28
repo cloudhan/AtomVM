@@ -163,6 +163,40 @@ term socket_heap_tuple_from_addr(Heap *heap, uint32_t addr)
     return port_heap_create_tuple_n(heap, 4, terms);
 }
 
+/**
+ * @brief Decode WSARecvFrom peer into gen_udp IPv4 terms.
+ * @details Driver sockets are AF_INET today; still honor @p ss_family so dual-stack
+ * / IPv4-mapped peers are not misread as garbage IPv4. Pure IPv6 has no 4-tuple
+ * representation in AtomVM yet — peer address falls back to {0,0,0,0} with port.
+ * Requires free heap for one 4-tuple (TUPLE_SIZE(4)).
+ */
+static void socket_peer_from_sockaddr(
+    const struct sockaddr_storage *ss, int addr_len, Heap *heap, term *out_addr, term *out_port)
+{
+    uint32_t host = 0;
+    uint16_t port = 0;
+
+    /* Windows uses ADDRESS_FAMILY (u_short); POSIX has sa_family_t. */
+    if (ss != NULL && addr_len >= (int) sizeof(ss->ss_family)) {
+        if (ss->ss_family == AF_INET && addr_len >= (int) sizeof(struct sockaddr_in)) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *) ss;
+            host = ntohl(sin->sin_addr.s_addr);
+            port = ntohs(sin->sin_port);
+        } else if (ss->ss_family == AF_INET6 && addr_len >= (int) sizeof(struct sockaddr_in6)) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *) ss;
+            port = ntohs(sin6->sin6_port);
+            if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+                const unsigned char *b = sin6->sin6_addr.s6_addr;
+                host = ((uint32_t) b[12] << 24) | ((uint32_t) b[13] << 16)
+                    | ((uint32_t) b[14] << 8) | (uint32_t) b[15];
+            }
+        }
+    }
+
+    *out_addr = socket_heap_tuple_from_addr(heap, host);
+    *out_port = term_from_int28(port);
+}
+
 term socket_create_packet_term(const char *buf, ssize_t len, int is_binary, Heap *heap, GlobalContext *glb)
 {
     if (is_binary) {
@@ -1780,9 +1814,9 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
                 AVM_ABORT();
             }
             term pid = socket_data->controlling_process;
-            struct sockaddr_in *sin = (struct sockaddr_in *) &op->addr;
-            term addr = socket_heap_tuple_from_addr(&heap, htonl(sin->sin_addr.s_addr));
-            term port = term_from_int28(htons(sin->sin_port));
+            term addr;
+            term port;
+            socket_peer_from_sockaddr(&op->addr, op->addr_len, &heap, &addr, &port);
             term packet = socket_create_packet_term(
                 op->buf, (ssize_t) transferred, binary ? 1 : 0, &heap, glb);
             term socket_pid = term_port_from_local_process_id(ctx->process_id);
@@ -1925,9 +1959,9 @@ void socket_driver_iocp_complete(GlobalContext *glb, struct Win32IocpOp *op, BOO
     term packet = socket_create_packet_term(op->buf, (ssize_t) transferred, binary ? 1 : 0, &heap, glb);
     term payload;
     if (is_recvfrom) {
-        struct sockaddr_in *sin = (struct sockaddr_in *) &op->addr;
-        term addr = socket_heap_tuple_from_addr(&heap, htonl(sin->sin_addr.s_addr));
-        term port = term_from_int28(htons(sin->sin_port));
+        term addr;
+        term port;
+        socket_peer_from_sockaddr(&op->addr, op->addr_len, &heap, &addr, &port);
         term addr_port_packet = port_heap_create_tuple3(&heap, addr, port, packet);
         payload = port_heap_create_ok_tuple(&heap, addr_port_packet);
     } else {

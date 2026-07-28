@@ -1449,7 +1449,9 @@ static term nif_socket_setopt(Context *ctx, int argc, term argv[])
                     option_value.imr_multiaddr.s_addr = htonl(inet_addr4_to_uint32(multiaddr));
                     option_value.imr_interface.s_addr = htonl(inet_addr4_to_uint32(interface));
 
-                    int res = setsockopt(rsrc_obj->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &option_value, sizeof(option_value));
+                    /* Winsock wants const char *; POSIX accepts const void *. */
+                    int res = setsockopt(rsrc_obj->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                        (const char *) &option_value, (socklen_t) sizeof(option_value));
 
                     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
                     if (UNLIKELY(res != 0)) {
