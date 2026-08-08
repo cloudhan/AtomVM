@@ -1,0 +1,42 @@
+gossip: starting name=linux port=9101 seed={{127,0,0,1},9100} run_ms=15000
+gossip: connected to seed {127,0,0,1}:9100
+gossip: SYN from win port=9100 view=[{win,{127,0,0,1},9100}]
+gossip: ACK from win port=9100 view=[{win,{127,0,0,1},9100},{linux,{127,0,0,1},9101}]
+gossip: GOSSIP from win (2 entries)
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[linux]: members=[linux,win] connections=[win]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[linux]: members=[linux,win] connections=[win]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[linux]: members=[linux,win] connections=[win]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[linux]: members=[linux,win] connections=[win]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[linux]: members=[linux,win] connections=[win]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[linux]: members=[linux,win] connections=[win]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[linux]: members=[linux,win] connections=[win]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[linux]: members=[linux,win] connections=[win]
+gossip[linux]: done members=[linux,win]

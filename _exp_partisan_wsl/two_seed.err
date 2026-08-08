@@ -1,0 +1,31 @@
+Warning: function os:getenv/2 cannot be resolved.
+CRASH 
+======
+pid: <0.5.0>
+
+Stacktrace:
+[{partisan_config,init,0,[{file,"/home/cloud/atomvm-exp/partisan/src/partisan_config.erl"},{line,433}]},{partisan_sup,init,1,[{file,"/home/cloud/atomvm-exp/partisan/src/partisan_sup.erl"},{line,79}]},{supervisor,init,1,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/supervisor.erl"},{line,208}]},{gen_server,init_it,4,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/gen_server.erl"},{line,148}]},{gen_server,init_it,4,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/gen_server.erl"},{line,151}]},{proc_lib,init_p,5,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/proc_lib.erl"},{line,330}]},{proc_lib,init_p,5,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/proc_lib.erl"},{line,330}]}]
+
+cp: #CP<module: 5, label: 119, offset: 0>
+
+x[0]: exit
+x[1]: {undef,[{partisan_config,init,0,[{file,"/home/cloud/atomvm-exp/partisan/src/partisan_config.erl"},{line,433}]},{partisan_sup,init,1,[{file,"/home/cloud/atomvm-exp/partisan/src/partisan_sup.erl"},{line,79}]},{supervisor,init,1,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/supervisor.erl"},{line,208}]},{gen_server,init_it,4,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/gen_server.erl"},{line,148}]},{gen_server,init_it,4,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/gen_server.erl"},{line,151}]},{proc_lib,init_p,5,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/proc_lib.erl"},{line,330}]},{proc_lib,init_p,5,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/proc_lib.erl"},{line,330}]}]}
+x[2]: {0,0,0,0,[{partisan_config,init,0,[{file,"/home/cloud/atomvm-exp/partisan/src/partisan_config.erl"},{line,433}]},{partisan_sup,init,1,[{file,"/home/cloud/atomvm-exp/partisan/src/partisan_sup.erl"},{line,79}]},{supervisor,init,1,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/supervisor.erl"},{line,208}]},{gen_server,init_it,4,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/gen_server.erl"},{line,148}]},{gen_server,init_it,4,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/gen_server.erl"},{line,151}]},{proc_lib,init_p,5,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/proc_lib.erl"},{line,330}]},{proc_lib,init_p,5,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/proc_lib.erl"},{line,330}]}],exit}
+
+Stack 
+-----
+
+
+
+Mailbox
+-------
+
+
+Monitors
+--------
+link to <0.4.0>
+monitored by <0.4.0> ref=5
+
+
+**End Of Crash Report**
+Return value: ok

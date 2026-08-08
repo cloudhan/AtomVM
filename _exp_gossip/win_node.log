@@ -1,0 +1,30 @@
+gossip: starting name=win port=9100 seed=undefined run_ms=12000
+gossip: inbound connection
+gossip: SYN from peer port=9101 view=[{peer,{127,0,0,1},9101}]
+gossip: ACK from peer port=9101 view=[{win,{127,0,0,1},9100},{peer,{127,0,0,1},9101}]
+gossip[win]: members=[peer,win] connections=[peer]
+gossip: GOSSIP from peer (2 entries)
+gossip: GOSSIP_ACK from peer (2 entries)
+gossip: GOSSIP from peer (2 entries)
+gossip: GOSSIP_ACK from peer (2 entries)
+gossip[win]: members=[peer,win] connections=[peer]
+gossip: GOSSIP from peer (2 entries)
+gossip: GOSSIP_ACK from peer (2 entries)
+gossip: GOSSIP from peer (2 entries)
+gossip: GOSSIP_ACK from peer (2 entries)
+gossip[win]: members=[peer,win] connections=[peer]
+gossip: GOSSIP from peer (2 entries)
+gossip: GOSSIP_ACK from peer (2 entries)
+gossip: GOSSIP from peer (2 entries)
+gossip: GOSSIP_ACK from peer (2 entries)
+gossip[win]: members=[peer,win] connections=[peer]
+gossip: GOSSIP from peer (2 entries)
+gossip: GOSSIP_ACK from peer (2 entries)
+gossip: GOSSIP from peer (2 entries)
+gossip: GOSSIP_ACK from peer (2 entries)
+gossip[win]: members=[peer,win] connections=[peer]
+gossip: GOSSIP from peer (2 entries)
+gossip: GOSSIP_ACK from peer (2 entries)
+gossip: peer closed
+gossip[win]: members=[peer,win] connections=""
+gossip[win]: done members=[peer,win]

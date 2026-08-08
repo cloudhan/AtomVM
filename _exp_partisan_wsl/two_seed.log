@@ -1,0 +1,41 @@
+
+=== partisan_exp on AtomVM ===
+env: GOSSIP_NAME="seed" PORT="19200" SEED=false RUN_MS="10000"
+-- module inventory --
+  partisan -> {module,partisan}
+  partisan_app -> {module,partisan_app}
+  partisan_config -> {module,partisan_config}
+  partisan_sup -> {module,partisan_sup}
+  partisan_peer_service -> {module,partisan_peer_service}
+  partisan_pluggable_peer_service_manager -> {module,partisan_pluggable_peer_service_manager}
+  partisan_gen_server -> {module,partisan_gen_server}
+  partisan_gen_statem -> {module,partisan_gen_statem}
+  partisan_gen_supervisor -> {module,partisan_gen_supervisor}
+  uuid -> {module,uuid}
+  telemetry -> {module,telemetry}
+  backoff -> {module,backoff}
+  application -> {module,application}
+  persistent_term -> {module,persistent_term}
+configured name='seed@127.0.0.1' peer_port=19200
+=============
+CRASH REPORT
+gen_server:init_it/4: Error initializing module supervisor
+Error: undef
+Parent: <0.4.0>
+Pid: <0.5.0>
+Stacktrace: [{partisan_config,init,0,[{file,"/home/cloud/atomvm-exp/partisan/src/partisan_config.erl"},{line,433}]},{partisan_sup,init,1,[{file,"/home/cloud/atomvm-exp/partisan/src/partisan_sup.erl"},{line,79}]},{supervisor,init,1,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/supervisor.erl"},{line,208}]},{gen_server,init_it,4,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/gen_server.erl"},{line,148}]},{gen_server,init_it,4,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/gen_server.erl"},{line,151}]},{proc_lib,init_p,5,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/proc_lib.erl"},{line,330}]},{proc_lib,init_p,5,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/proc_lib.erl"},{line,330}]}]
+=============
+PARTISAN_START: failed {exit,{undef,[{partisan_config,init,0,[{file,"/home/cloud/atomvm-exp/partisan/src/partisan_config.erl"},{line,433}]},{partisan_sup,init,1,[{file,"/home/cloud/atomvm-exp/partisan/src/partisan_sup.erl"},{line,79}]},{supervisor,init,1,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/supervisor.erl"},{line,208}]},{gen_server,init_it,4,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/gen_server.erl"},{line,148}]},{gen_server,init_it,4,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/gen_server.erl"},{line,151}]},{proc_lib,init_p,5,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/proc_lib.erl"},{line,330}]},{proc_lib,init_p,5,[{file,"c:/Users/cloud/workspaces/AtomVM/libs/estdlib/src/proc_lib.erl"},{line,330}]}]}}
+Falling back to mini TCP membership.
+fallback: name=seed port=19200 seed=undefined run_ms=10000
+fallback: inbound
+fallback[seed]: members=[peer,seed]
+fallback[seed]: members=[peer,seed]
+fallback[seed]: members=[peer,seed]
+fallback[seed]: members=[peer,seed]
+fallback[seed]: members=[peer,seed]
+fallback[seed]: members=[peer,seed]
+fallback[seed]: members=[peer,seed]
+fallback[seed]: members=[peer,seed]
+fallback[seed]: members=[peer,seed]
+fallback done members=[peer,seed]

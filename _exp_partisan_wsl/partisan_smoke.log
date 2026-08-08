@@ -1,0 +1,12 @@
+partisan -> {module,partisan}
+partisan_config -> {module,partisan_config}
+partisan_app -> {module,partisan_app}
+partisan_gen_server -> {module,partisan_gen_server}
+uuid -> {module,uuid}
+telemetry -> {module,telemetry}
+backoff -> {module,backoff}
+trying partisan:start()
+Warning: function application:ensure_all_started/1 cannot be resolved.
+caught error:undef
+[{partisan,start,0,[{file,"/home/cloud/atomvm-exp/partisan/src/partisan.erl"},{line,300}]},{partisan_smoke,start,0,[{file,"/tmp/partisan_smoke.erl"},{line,11}]}]
+Return value: ok

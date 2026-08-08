@@ -1,0 +1,28 @@
+gossip: starting name=peer port=9101 seed={{127,0,0,1},9100} run_ms=10000
+gossip: connected to seed {127,0,0,1}:9100
+gossip: SYN from win port=9100 view=[{win,{127,0,0,1},9100}]
+gossip: ACK from win port=9100 view=[{win,{127,0,0,1},9100},{peer,{127,0,0,1},9101}]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[peer]: members=[peer,win] connections=[win]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[peer]: members=[peer,win] connections=[win]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[peer]: members=[peer,win] connections=[win]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[peer]: members=[peer,win] connections=[win]
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip: GOSSIP_ACK from win (2 entries)
+gossip: GOSSIP from win (2 entries)
+gossip[peer]: members=[peer,win] connections=[win]
+gossip[peer]: done members=[peer,win]

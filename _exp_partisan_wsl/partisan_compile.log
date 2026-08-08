@@ -1,0 +1,23 @@
+[0;32m===> Verifying dependencies...
+[0m[0;32m===> Fetching backoff v1.1.6
+[0m[0;32m===> Fetching opentelemetry_api v1.2.1
+[0m[0;32m===> Fetching telemetry v1.1.0
+[0m[0;32m===> Fetching types v0.1.8
+[0m[0;32m===> Fetching rebar3_proper v0.12.1
+[0m[0;32m===> Analyzing applications...
+[0m[0;32m===> Compiling rebar3_proper
+[0m[0;32m===> Fetching uuid v2.0.5
+[0m[0;32m===> Fetching opentelemetry_semantic_conventions v0.2.0
+[0m[0;32m===> Fetching quickrand v2.0.5
+[0m[0;32m===> Analyzing applications...
+[0m[0;32m===> Compiling opentelemetry_semantic_conventions
+[0m[0;32m===> Compiling opentelemetry_api
+[0m[0;32m===> Compiling backoff
+[0m[0;32m===> Compiling types
+[0m[0;32m===> Compiling telemetry
+[0m[0;32m===> Compiling quickrand
+[0m[0;32m===> Compiling uuid
+[0mGenerated 7 partisan OTP module beams into /home/cloud/atomvm-exp/partisan/_build/default/lib/partisan/ebin/
+[0;32m===> Analyzing applications...
+[0m[0;32m===> Compiling partisan
+[0m
