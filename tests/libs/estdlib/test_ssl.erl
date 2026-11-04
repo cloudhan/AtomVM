@@ -50,22 +50,19 @@ is_ssl_available() ->
 test_ssl() ->
     ok = ssl:start(),
     ok = test_start_twice(),
-    %% Live host tests depend on test.atomvm.org; skip cleanly when the
-    %% network/TLS endpoint is down so CI hard-fail stays meaningful.
-    case ssl:connect("test.atomvm.org", 443, [{verify, verify_none}, {active, false}]) of
-        {ok, Probe} ->
-            ok = ssl:close(Probe),
-            ok = test_connect_error(),
-            ok = test_send_recv(),
-            ok = test_send_recv_zero();
-        {error, Reason} ->
-            io:format("Warning: skipping test_ssl network tests (~p)~n", [Reason])
-    end,
+    ok = test_connect_close(),
+    ok = test_connect_error(),
+    ok = test_send_recv(),
+    ok = test_send_recv_zero(),
     ok = ssl:stop(),
     ok.
 
 test_start_twice() ->
     ok = ssl:start().
+
+test_connect_close() ->
+    {ok, SSLSocket} = ssl:connect("test.atomvm.org", 443, [{verify, verify_none}, {active, false}]),
+    ok = ssl:close(SSLSocket).
 
 test_connect_error() ->
     {error, _Error} = ssl:connect("test.atomvm.org", 80, [{verify, verify_none}, {active, false}]),

@@ -25,20 +25,12 @@
 -include("etest.hrl").
 
 test() ->
-    Backends =
-        case has_inet_port_driver() of
-            true ->
-                [[{inet_backend, inet}], [{inet_backend, socket}]];
-            false ->
-                %% Windows host: no socket_driver port; use socket NIF backend only.
-                [[{inet_backend, socket}], []]
-        end,
     [
         ok = test_send_receive(SpawnControllingProcess, IsActive, Mode, BackendOption)
      || SpawnControllingProcess <- [false, true],
         IsActive <- [false, true],
         Mode <- [binary, list],
-        BackendOption <- Backends
+        BackendOption <- [[{inet_backend, inet}], [{inet_backend, socket}]]
     ],
     ok.
 
@@ -164,8 +156,3 @@ count_passive_received(Socket, Mode, I) ->
             erlang:display({count_passive_received, unexpected, Other}),
             count_passive_received(Socket, Mode, I)
     end.
-
-%% @private
-%% True when the legacy socket port driver (gen_udp_inet) is available.
-has_inet_port_driver() ->
-    true.
