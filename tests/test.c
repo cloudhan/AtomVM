@@ -884,16 +884,24 @@ int main(int argc, char **argv)
 
     /* Binary lives in tests/; beams are under tests/erlang_tests/ (chdir later). */
     {
-        char path_buf[1024];
-        if (strlen(name) >= sizeof(path_buf)) {
+        size_t path_buf_size = 32768;
+        char *path_buf = malloc(path_buf_size);
+        if (path_buf == NULL) {
+            fprintf(stderr, "Out of memory\n");
+            return EXIT_FAILURE;
+        }
+        if (strlen(name) >= path_buf_size) {
             fprintf(stderr, "Executable path too long\n");
+            free(path_buf);
             return EXIT_FAILURE;
         }
         memcpy(path_buf, name, strlen(name) + 1);
         if (chdir(dirname(path_buf)) != 0) {
             perror("Error changing to tests directory");
+            free(path_buf);
             return EXIT_FAILURE;
         }
+        free(path_buf);
     }
 
     int opt;
