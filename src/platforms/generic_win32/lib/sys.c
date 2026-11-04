@@ -24,6 +24,7 @@
 #include "defaultatoms.h"
 #include "globalcontext.h"
 #include "iff.h"
+#include "mapped_file.h"
 #include "module.h"
 #include "otp_net.h"
 #include "otp_socket.h"
@@ -785,51 +786,24 @@ Module *sys_load_module_from_file(GlobalContext *global, const char *path)
 {
     TRACE("sys_load_module_from_file: %s\n", path);
 
-    FILE *f = fopen(path, "rb");
-    if (IS_NULL_PTR(f)) {
+    MappedFile *beam_file = mapped_file_open_beam(path);
+    if (IS_NULL_PTR(beam_file)) {
         return NULL;
     }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    long file_size = ftell(f);
-    if (file_size < 0) {
-        fclose(f);
-        return NULL;
-    }
-    if (fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return NULL;
-    }
-
-    uint8_t *buf = malloc((size_t) file_size);
-    if (IS_NULL_PTR(buf)) {
-        fclose(f);
-        return NULL;
-    }
-    size_t nread = fread(buf, 1, (size_t) file_size, f);
-    fclose(f);
-    if (nread != (size_t) file_size) {
-        free(buf);
-        return NULL;
-    }
-
-    if (UNLIKELY(!iff_is_valid_beam(buf))) {
+    if (UNLIKELY(!iff_is_valid_beam(beam_file->mapped))) {
         fprintf(stderr, "%s is not a valid BEAM file.\n", path);
-        free(buf);
+        mapped_file_close(beam_file);
         return NULL;
     }
+    const void *beam_module = beam_file->mapped;
+    uint32_t beam_module_size = beam_file->size;
 
-    Module *new_module = module_new_from_iff_binary(global, buf, (uint32_t) file_size);
+    Module *new_module = module_new_from_iff_binary(global, beam_module, beam_module_size);
     if (IS_NULL_PTR(new_module)) {
-        free(buf);
+        mapped_file_close(beam_file);
         return NULL;
     }
-    /* Module holds pointers into buf; free via platform data when destroyed is not
-     * wired for MVP — leak is acceptable only for short-lived CLI loads. Prefer
-     * AVM packs for production use. */
-    new_module->module_platform_data = buf;
+    new_module->module_platform_data = beam_file;
     return new_module;
 }
 
