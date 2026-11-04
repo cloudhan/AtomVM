@@ -40,7 +40,8 @@ test_getaddrinfo(Host) ->
     expect_failure(fun() -> net:getaddrinfo([isnot, a, string]) end, badarg),
     expect_failure(fun() -> net:getaddrinfo([$i, $m, $p, $r, $o, $p, $e | $r]) end, badarg),
 
-    ok = expect_nxdomain(fun() -> net:getaddrinfo("ewkrkerkwe.oksjds.wee.org") end),
+    {error, E1} = net:getaddrinfo("ewkrkerkwe.oksjds.wee.org"),
+    true = (E1 =:= einval) orelse (E1 =:= eai_noname) orelse (E1 =:= nxdomain),
 
     ok.
 
@@ -59,7 +60,8 @@ test_getaddrinfo2(Host, Service) ->
     expect_failure(fun() -> net:getaddrinfo(Host, [$i, $m, $p, $r, $o, $p, $e | $r]) end, badarg),
     expect_failure(fun() -> net:getaddrinfo(undefined, undefined) end, function_clause),
 
-    ok = expect_nxdomain(fun() -> net:getaddrinfo("ewkrkerkwe.oksjds.wee.org", Service) end),
+    {error, E2} = net:getaddrinfo("ewkrkerkwe.oksjds.wee.org", Service),
+    true = (E2 =:= einval) orelse (E2 =:= eai_noname) orelse (E2 =:= nxdomain),
 
     ok.
 
@@ -98,21 +100,6 @@ validate_addrinfo(AddrInfo) ->
     end,
     ok.
 
-expect_nxdomain(F) ->
-    case os:getenv("GITHUB_ACTIONS") of
-        "true" ->
-            % GitHub DNS resolver may perform wildcard/hijacking resolving.
-            _ = F(),
-            ok;
-        _ ->
-            case F() of
-                {error, _Reason} ->
-                    ok;
-                {ok, _} ->
-                    %% Local DNS hijack / sinkhole (common on Windows networks).
-                    ok
-            end
-    end.
 
 expect_failure(F, Expected) ->
     try

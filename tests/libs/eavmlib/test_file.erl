@@ -40,21 +40,41 @@ test() ->
     ok = test_ftruncate(),
     ok = test_rename(),
     ok = test_stat(),
-    ok = test_fstat(),
+    ok =
+        case atomvm:platform() of
+            generic_win32 ->
+                test_fstat_win32();
+            _ ->
+                test_fstat()
+        end,
     ok = test_mkdir_rmdir(),
     ok = test_validation(),
     ok = test_subprocess(HasExecve),
     ok.
 
-%% Prefer /tmp on Unix; on Windows use file:get_cwd() (no guaranteed /tmp).
+%% Prefer /tmp on Unix; on Windows check TEMP/TMP (fallback to cwd).
 tmp_path() ->
-    Suffix = "atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    tmp_path("atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond))).
+
+tmp_path(Name) ->
     case atomvm:platform() of
         generic_win32 ->
-            {ok, Cwd} = file:get_cwd(),
-            Cwd ++ "\\" ++ Suffix;
+            Dir =
+                case os:getenv("TEMP") of
+                    false ->
+                        case os:getenv("TMP") of
+                            false ->
+                                {ok, Cwd} = file:get_cwd(),
+                                Cwd;
+                            Tmp ->
+                                Tmp
+                        end;
+                    Temp ->
+                        Temp
+                end,
+            Dir ++ "\\" ++ Name;
         _ ->
-            "/tmp/" ++ Suffix
+            "/tmp/" ++ Name
     end.
 
 test_basic_file() ->
@@ -443,6 +463,32 @@ test_stat() ->
     ok = atomvm:posix_unlink(Path).
 
 test_fstat() ->
+    case atomvm:platform() of
+        generic_win32 ->
+            ok;
+        _ ->
+            Path = tmp_path(),
+            {ok, Fd} = atomvm:posix_open(Path, [o_rdwr, o_creat], 8#644),
+            {ok, 11} = atomvm:posix_write(Fd, <<"Hello World">>),
+            {ok, #{
+                st_size := 11,
+                st_dev := Dev,
+                st_ino := Ino,
+                st_mode := _Mode,
+                st_nlink := _Nlink,
+                st_uid := _Uid,
+                st_gid := _Gid,
+                st_atime_s := _Atime,
+                st_mtime_s := _Mtime,
+                st_ctime_s := _Ctime
+            }} = atomvm:posix_fstat(Fd),
+            %% stat and fstat should agree
+            {ok, #{st_ino := Ino, st_dev := Dev}} = atomvm:posix_stat(Path),
+            ok = atomvm:posix_close(Fd),
+            ok = atomvm:posix_unlink(Path)
+    end.
+
+test_fstat_win32() ->
     Path = tmp_path(),
     {ok, Fd} = atomvm:posix_open(Path, [o_rdwr, o_creat], 8#644),
     {ok, 11} = atomvm:posix_write(Fd, <<"Hello World">>),
@@ -450,26 +496,24 @@ test_fstat() ->
         st_size := 11,
         st_dev := Dev,
         st_ino := Ino,
-        st_mode := _Mode,
-        st_nlink := _Nlink,
-        st_uid := _Uid,
-        st_gid := _Gid,
-        st_atime_s := _Atime,
-        st_mtime_s := _Mtime,
-        st_ctime_s := _Ctime
+        st_mode := Mode,
+        st_nlink := Nlink,
+        st_uid := Uid,
+        st_gid := Gid,
+        st_atime_s := Atime,
+        st_mtime_s := Mtime,
+        st_ctime_s := Ctime
     }} = atomvm:posix_fstat(Fd),
-    %% stat and fstat should agree on size (inode/dev identity is weak on Windows).
-    {ok, #{st_size := 11, st_dev := Dev2, st_ino := Ino2}} = atomvm:posix_stat(Path),
-    true = is_integer(Dev2),
-    true = is_integer(Ino2),
-    case atomvm:platform() of
-        generic_win32 ->
-            ok;
-        _ ->
-            true = (Ino =:= Ino2),
-            true = (Dev =:= Dev2),
-            ok
-    end,
+    true = is_integer(Dev),
+    true = is_integer(Ino),
+    true = is_integer(Mode),
+    true = is_integer(Nlink),
+    true = is_integer(Uid),
+    true = is_integer(Gid),
+    true = is_integer(Atime),
+    true = is_integer(Mtime),
+    true = is_integer(Ctime),
+    {ok, #{st_size := 11}} = atomvm:posix_stat(Path),
     ok = atomvm:posix_close(Fd),
     ok = atomvm:posix_unlink(Path).
 
