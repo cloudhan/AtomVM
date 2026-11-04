@@ -623,9 +623,14 @@ static inline term make_error_tuple(term reason, Context *ctx)
 /**
  * @brief Like make_error_tuple but using last socket errno (POSIX or mapped WSA).
  */
+static inline term make_POSIX_error(int err, Context *ctx)
+{
+    return make_error_tuple(posix_errno_to_term(err, ctx->global), ctx);
+}
+
 static term make_errno_tuple(Context *ctx)
 {
-    return make_error_tuple(posix_errno_to_term(otp_socket_os_errno(), ctx->global), ctx);
+    return make_POSIX_error(otp_socket_os_errno(), ctx);
 }
 #elif OTP_SOCKET_LWIP
 static term make_lwip_err_tuple(err_t err, Context *ctx)
@@ -1627,9 +1632,11 @@ static term nif_socket_sockname(Context *ctx, int argc, term argv[])
     int res = getsockname(rsrc_obj->fd, (struct sockaddr *) &addr, &addrlen);
 
     if (UNLIKELY(res != 0)) {
+        otp_socket_os_capture_error();
+        int err = otp_socket_os_errno();
         AVM_LOGE(TAG, "Unable to getsockname: fd=%i res=%i.", rsrc_obj->fd, res);
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_errno_tuple(ctx);
+        return make_POSIX_error(err, ctx);
     }
     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
 
@@ -1726,9 +1733,11 @@ static term nif_socket_peername(Context *ctx, int argc, term argv[])
     int res = getpeername(rsrc_obj->fd, (struct sockaddr *) &addr, &addrlen);
 
     if (UNLIKELY(res != 0)) {
+        otp_socket_os_capture_error();
+        int err = otp_socket_os_errno();
         AVM_LOGE(TAG, "Unable to getpeername: fd=%i res=%i.", rsrc_obj->fd, res);
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_errno_tuple(ctx);
+        return make_POSIX_error(err, ctx);
     }
     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
 
@@ -2625,9 +2634,14 @@ static ssize_t do_socket_send(struct SocketResource *rsrc_obj, const uint8_t *bu
         }
 
         sent_data = sendto(rsrc_obj->fd, buf, len, 0, (struct sockaddr *) &destaddr, dest_len);
-
+        if (sent_data == -1) {
+            otp_socket_os_capture_error();
+        }
     } else {
         sent_data = send(rsrc_obj->fd, buf, len, 0);
+        if (sent_data == -1) {
+            otp_socket_os_capture_error();
+        }
     }
     if (sent_data < 0) {
         int sock_err = otp_socket_os_errno();

@@ -81,23 +81,31 @@ static int map_wsa_to_errno(int wsa)
 
 static void capture_wsa_error(void)
 {
-    int mapped = map_wsa_to_errno(WSAGetLastError());
-    errno = mapped ? mapped : errno;
+    int wsa = WSAGetLastError();
+    if (wsa != 0) {
+        errno = map_wsa_to_errno(wsa);
+        WSASetLastError(0);
+    }
 }
 
-void otp_socket_platform_init(void)
+static BOOL CALLBACK do_init_wsa(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *Context)
 {
-    static int initialized = 0;
-    if (initialized) {
-        return;
-    }
+    (void) InitOnce;
+    (void) Parameter;
+    (void) Context;
     WSADATA wsa_data;
     int rc = WSAStartup(MAKEWORD(2, 2), &wsa_data);
     if (rc != 0) {
         fprintf(stderr, "WSAStartup failed: %d\n", rc);
         abort();
     }
-    initialized = 1;
+    return TRUE;
+}
+
+void otp_socket_platform_init(void)
+{
+    static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&init_once, do_init_wsa, NULL, NULL);
 }
 
 bool otp_socket_platform_supports_peek(void)
@@ -134,10 +142,12 @@ void otp_socket_os_capture_error(void)
 
 int otp_socket_os_errno(void)
 {
-    /* Prefer live WSA status (set by the failed Winsock call). */
+    if (errno != 0) {
+        return errno;
+    }
     int wsa = WSAGetLastError();
     if (wsa != 0) {
         return map_wsa_to_errno(wsa);
     }
-    return errno;
+    return 0;
 }
