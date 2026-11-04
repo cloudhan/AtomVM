@@ -21,6 +21,7 @@
 #include "otp_socket_platform.h"
 
 #include <stdint.h>
+#include <stdlib.h>
 
 static int map_wsa_to_errno(int wsa)
 {
@@ -142,12 +143,11 @@ void otp_socket_os_capture_error(void)
 
 int otp_socket_os_errno(void)
 {
-    if (errno != 0) {
-        return errno;
-    }
     int wsa = WSAGetLastError();
     if (wsa != 0) {
-        return map_wsa_to_errno(wsa);
+        errno = map_wsa_to_errno(wsa);
+        WSASetLastError(0);
+        return errno;
     }
-    return 0;
+    return errno;
 }
