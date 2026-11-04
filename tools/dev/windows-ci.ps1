@@ -31,7 +31,18 @@ Set-Location $RepoRoot
 
 # Prefer project rebar3 wrapper; allow predownloaded escript in Downloads.
 $devTools = Join-Path $RepoRoot "tools\dev"
-$env:Path = "C:\Program Files\Erlang OTP\bin;C:\Program Files\Elixir\bin;$devTools;" + $env:Path
+$extraPaths = @($devTools)
+if (-not (Get-Command escript -ErrorAction SilentlyContinue)) {
+    if (Test-Path "C:\Program Files\Erlang OTP\bin") {
+        $extraPaths = @("C:\Program Files\Erlang OTP\bin") + $extraPaths
+    }
+}
+if (-not (Get-Command elixir -ErrorAction SilentlyContinue)) {
+    if (Test-Path "C:\Program Files\Elixir\bin") {
+        $extraPaths = @("C:\Program Files\Elixir\bin") + $extraPaths
+    }
+}
+$env:Path = ($extraPaths -join ";") + ";" + $env:Path
 $downloadsRebar = Join-Path $env:USERPROFILE "Downloads\rebar3"
 $localRebar = Join-Path $devTools "rebar3"
 if ((-not (Test-Path $localRebar)) -and (Test-Path $downloadsRebar)) {
@@ -53,27 +64,6 @@ function Find-VsDevCmd {
         throw "VsDevCmd.bat not found under $installPath"
     }
     return $devCmd
-}
-
-function Invoke-InMsVcEnv {
-    param(
-        [string]$CommandLine
-    )
-    $vsDevCmd = Find-VsDevCmd
-    # Import MSVC env into this process via a temporary cmd invocation dumping env.
-    $temp = [System.IO.Path]::GetTempFileName()
-    cmd.exe /c "`"$vsDevCmd`" -arch=$Arch -host_arch=$Arch >nul && set > `"$temp`""
-    Get-Content $temp | ForEach-Object {
-        if ($_ -match '^(.*?)=(.*)$') {
-            Set-Item -Path "Env:$($matches[1])" -Value $matches[2]
-        }
-    }
-    Remove-Item $temp -Force
-    Write-Host "==> $CommandLine" -ForegroundColor Cyan
-    Invoke-Expression $CommandLine
-    if ($LASTEXITCODE -ne 0) {
-        throw "Command failed with exit code $LASTEXITCODE : $CommandLine"
-    }
 }
 
 function Ensure-Tool {
@@ -103,10 +93,18 @@ Remove-Item $temp -Force
 $cmake = Ensure-Tool "cmake" "Install CMake or use VS CMake tools."
 # Prefer ninja from PATH; VS ships one under CommonExtensions.
 if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
-    $vsNinja = Join-Path (Split-Path (Split-Path (Get-Command cl).Source)) "..\..\..\..\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
-    $vsNinja = "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
-    if (Test-Path $vsNinja) {
-        $env:PATH = "$(Split-Path $vsNinja);$env:PATH"
+    $vsNinjaCandidates = @()
+    if ($env:VSINSTALLDIR) {
+        $vsNinjaCandidates += Join-Path $env:VSINSTALLDIR "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+    }
+    if (Get-Command cl -ErrorAction SilentlyContinue) {
+        $vsNinjaCandidates += Join-Path (Split-Path (Split-Path (Get-Command cl).Source)) "..\..\..\..\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+    }
+    foreach ($cand in $vsNinjaCandidates) {
+        if (Test-Path $cand) {
+            $env:PATH = "$(Split-Path $cand);$env:PATH"
+            break
+        }
     }
 }
 $null = Ensure-Tool "ninja" "Install Ninja or use the copy bundled with Visual Studio CMake tools."
@@ -129,13 +127,18 @@ if ($RuntimeOnly) {
 }
 
 # Prefer a prebuilt packbeam escript (avoids rebar3/Hex hangs on some Windows networks).
-$packbeamCandidates = @(
-    (Join-Path $env:USERPROFILE "workspaces\atomvm_packbeam\_build\default\bin\packbeam"),
-    (Join-Path $RepoRoot "..\atomvm_packbeam\_build\default\bin\packbeam"),
-    "C:\Users\cloud\workspaces\atomvm_packbeam\_build\default\bin\packbeam"
-)
+$packbeamCandidates = @()
+if ($env:AVM_PACKBEAM_ESCRIPT) {
+    $packbeamCandidates += $env:AVM_PACKBEAM_ESCRIPT
+}
+$packbeamCandidates += Join-Path (Split-Path $RepoRoot -Parent) "atomvm_packbeam\_build\default\bin\packbeam"
+$packbeamCandidates += Join-Path $env:USERPROFILE "workspaces\atomvm_packbeam\_build\default\bin\packbeam"
+$packbeamCmd = Get-Command packbeam -ErrorAction SilentlyContinue
+if ($packbeamCmd) {
+    $packbeamCandidates += $packbeamCmd.Source
+}
 foreach ($p in $packbeamCandidates) {
-    if (Test-Path $p) {
+    if ($p -and (Test-Path $p)) {
         $cmakeArgs += "-DPACKBEAM_PREBUILT=$p"
         Write-Host "PACKBEAM_PREBUILT=$p"
         break
