@@ -129,8 +129,6 @@ listen(Port, Options) ->
                 ?DEFAULT_OPTIONS, proplist_to_map(Options)
             ),
             Addr = maps:get(ifaddr, EffectiveOptions, any),
-            %% Harmless on all platforms; needed for rapid re-bind on Windows.
-            _ = socket:setopt(Socket, {socket, reuseaddr}, true),
             case socket:bind(Socket, #{family => Family, addr => Addr, port => Port}) of
                 ok ->
                     case socket:listen(Socket) of
