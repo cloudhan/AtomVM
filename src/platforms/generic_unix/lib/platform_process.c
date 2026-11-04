@@ -41,31 +41,35 @@ int platform_process_spawn(const char *path, char *const argv[], char *const env
     int r = 0;
 
 #if HAVE_POSIX_SPAWN_CLOEXEC_DEFAULT
+    posix_spawn_file_actions_t file_actions;
+    posix_spawnattr_t spawn_attrs;
+    bool file_actions_inited = false;
+    bool spawn_attrs_inited = false;
     do {
-        posix_spawn_file_actions_t file_actions;
-        posix_spawnattr_t spawn_attrs;
         if ((r = posix_spawn_file_actions_init(&file_actions)) != 0) {
             break;
         }
+        file_actions_inited = true;
         if ((r = posix_spawn_file_actions_adddup2(&file_actions, pstdout[1], 1)) != 0) {
             break;
         }
         if ((r = posix_spawnattr_init(&spawn_attrs)) != 0) {
             break;
         }
+        spawn_attrs_inited = true;
         if ((r = posix_spawnattr_setflags(&spawn_attrs, POSIX_SPAWN_CLOEXEC_DEFAULT)) != 0) {
             break;
         }
         if ((r = posix_spawn(&pid, path, &file_actions, &spawn_attrs, argv, child_env)) != 0) {
             break;
         }
-        if ((r = posix_spawnattr_destroy(&spawn_attrs)) != 0) {
-            break;
-        }
-        if ((r = posix_spawn_file_actions_destroy(&file_actions)) != 0) {
-            break;
-        }
     } while (0);
+    if (spawn_attrs_inited) {
+        posix_spawnattr_destroy(&spawn_attrs);
+    }
+    if (file_actions_inited) {
+        posix_spawn_file_actions_destroy(&file_actions);
+    }
     if (r != 0) {
         close(pstdout[0]);
         close(pstdout[1]);
