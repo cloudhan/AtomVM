@@ -35,6 +35,8 @@ int ftruncate(int fd, off_t length)
     return 0;
 }
 
+static SRWLOCK pread_pwrite_lock = SRWLOCK_INIT;
+
 ssize_t pread(int fd, void *buf, size_t count, off_t offset)
 {
     HANDLE h = (HANDLE) _get_osfhandle(fd);
@@ -49,14 +51,25 @@ ssize_t pread(int fd, void *buf, size_t count, off_t offset)
     if (count == 0) {
         return 0;
     }
+    AcquireSRWLockExclusive(&pread_pwrite_lock);
+    LARGE_INTEGER zero = { 0 };
+    LARGE_INTEGER saved_pos = { 0 };
+    if (!SetFilePointerEx(h, zero, &saved_pos, FILE_CURRENT)) {
+        ReleaseSRWLockExclusive(&pread_pwrite_lock);
+        errno = EIO;
+        return -1;
+    }
     DWORD bytes_to_read = (DWORD) (count > MAXDWORD ? MAXDWORD : count);
     OVERLAPPED ov;
     memset(&ov, 0, sizeof(ov));
     ov.Offset = (DWORD) ((uint64_t) offset & 0xFFFFFFFFu);
     ov.OffsetHigh = (DWORD) ((uint64_t) offset >> 32);
     DWORD bytes_read = 0;
-    if (!ReadFile(h, buf, bytes_to_read, &bytes_read, &ov)) {
-        DWORD err = GetLastError();
+    BOOL ok = ReadFile(h, buf, bytes_to_read, &bytes_read, &ov);
+    DWORD err = ok ? 0 : GetLastError();
+    (void) SetFilePointerEx(h, saved_pos, NULL, FILE_BEGIN);
+    ReleaseSRWLockExclusive(&pread_pwrite_lock);
+    if (!ok) {
         if (err == ERROR_HANDLE_EOF) {
             return 0;
         }
@@ -90,14 +103,25 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset)
     if (count == 0) {
         return 0;
     }
+    AcquireSRWLockExclusive(&pread_pwrite_lock);
+    LARGE_INTEGER zero = { 0 };
+    LARGE_INTEGER saved_pos = { 0 };
+    if (!SetFilePointerEx(h, zero, &saved_pos, FILE_CURRENT)) {
+        ReleaseSRWLockExclusive(&pread_pwrite_lock);
+        errno = EIO;
+        return -1;
+    }
     DWORD bytes_to_write = (DWORD) (count > MAXDWORD ? MAXDWORD : count);
     OVERLAPPED ov;
     memset(&ov, 0, sizeof(ov));
     ov.Offset = (DWORD) ((uint64_t) offset & 0xFFFFFFFFu);
     ov.OffsetHigh = (DWORD) ((uint64_t) offset >> 32);
     DWORD bytes_written = 0;
-    if (!WriteFile(h, buf, bytes_to_write, &bytes_written, &ov)) {
-        DWORD err = GetLastError();
+    BOOL ok = WriteFile(h, buf, bytes_to_write, &bytes_written, &ov);
+    DWORD err = ok ? 0 : GetLastError();
+    (void) SetFilePointerEx(h, saved_pos, NULL, FILE_BEGIN);
+    ReleaseSRWLockExclusive(&pread_pwrite_lock);
+    if (!ok) {
         switch (err) {
             case ERROR_ACCESS_DENIED:
                 errno = EACCES;
