@@ -242,17 +242,9 @@ controlling_process({?GEN_TCP_MONIKER, Socket, Module}, Pid) ->
 get_inet_backend_module(Options) ->
     case proplists:get_value(inet_backend, Options) of
         undefined ->
-            default_inet_backend_module();
+            gen_tcp_inet;
         inet ->
             gen_tcp_inet;
         socket ->
             gen_tcp_socket
     end.
-
-%% @private
-%% Default to the inet port driver (socket_driver) on all AtomVM platforms that
-%% provide it, including Windows (IOCP completion path). Explicit
-%% `{inet_backend, socket}` selects the otp_socket NIF backend.
-default_inet_backend_module() ->
-    gen_tcp_inet.
-

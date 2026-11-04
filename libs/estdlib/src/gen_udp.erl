@@ -184,16 +184,9 @@ controlling_process({?GEN_UDP_MONIKER, Socket, Module}, Pid) ->
 get_inet_backend_module(Options) ->
     case proplists:get_value(inet_backend, Options) of
         undefined ->
-            default_inet_backend_module();
+            gen_udp_inet;
         inet ->
             gen_udp_inet;
         socket ->
             gen_udp_socket
     end.
-
-%% @private
-%% Default to the inet port driver on all platforms that provide it (including
-%% Windows). Use `{inet_backend, socket}` for the otp_socket NIF path.
-default_inet_backend_module() ->
-    gen_udp_inet.
-
