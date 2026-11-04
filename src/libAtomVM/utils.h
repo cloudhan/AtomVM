@@ -65,8 +65,7 @@ extern "C" {
 /* Little-endian detection: GCC/Clang predefs, or Windows/MSVC (LE only). */
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #define AVM_LITTLE_ENDIAN 1
-#elif defined(_WIN32) || defined(_MSC_VER) || defined(__LITTLE_ENDIAN__) \
-    || (defined(__BYTE_ORDER) && defined(__LITTLE_ENDIAN) && (__BYTE_ORDER == __LITTLE_ENDIAN))
+#elif defined(_WIN32)
 #define AVM_LITTLE_ENDIAN 1
 #elif defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
 #define AVM_BIG_ENDIAN 1
@@ -86,6 +85,9 @@ extern "C" {
 #endif
 #ifndef __BYTE_ORDER__
 #define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__
+#endif
+#ifndef __LITTLE_ENDIAN__
+#define __LITTLE_ENDIAN__ 1
 #endif
 #elif defined(AVM_BIG_ENDIAN)
 #ifndef __ORDER_LITTLE_ENDIAN__
@@ -228,7 +230,7 @@ extern "C" {
 #define ENDIAN_SWAP_16(value) (value)
 
 #else
-#error "Unsupported byte order: only little-endian (and known big-endian) hosts are supported."
+#error "Unsupported __BYTE_ORDER__ value."
 #endif
 
 // Some SDKs (stm32) define this macro
