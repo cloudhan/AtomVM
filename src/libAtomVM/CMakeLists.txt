@@ -157,7 +157,7 @@ endif()
 
 # MSVC lacks a portable POSIX environ swap for TZ; use setenv fallback in nifs.
 if(WIN32)
-    target_compile_definitions(libAtomVM PUBLIC AVM_TZ_USE_SETENV_FALLBACK=1)
+    target_compile_definitions(libAtomVM PUBLIC WIN32_LEAN_AND_MEAN AVM_TZ_USE_SETENV_FALLBACK=1)
 endif()
 include(CheckCSourceCompiles)
 set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -Werror=unknown-pragmas")
