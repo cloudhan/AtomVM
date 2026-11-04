@@ -15,10 +15,6 @@
 #define AVM_WIN32_DIRENT_H_
 
 #include <stddef.h>
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
 
 #ifdef __cplusplus

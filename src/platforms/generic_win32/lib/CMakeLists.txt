@@ -56,11 +56,11 @@ set(
 
 add_library(libAtomVM${PLATFORM_LIB_SUFFIX} ${SOURCE_FILES} ${HEADER_FILES})
 target_compile_features(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC c_std_11)
+target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC WIN32_LEAN_AND_MEAN)
 
 if(MSVC)
     target_compile_options(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC /W3)
     target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC _CRT_SECURE_NO_WARNINGS)
-    target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_TZ_USE_SETENV_FALLBACK=1)
 endif()
 
 if (NOT AVM_DISABLE_SMP)

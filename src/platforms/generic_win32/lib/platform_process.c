@@ -21,9 +21,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
 
 /** @brief True if arg must be quoted for CreateProcess/cmd parsing. */
