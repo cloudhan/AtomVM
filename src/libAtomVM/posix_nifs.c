@@ -344,6 +344,11 @@ static term nif_atomvm_posix_open(Context *ctx, int argc, term argv[])
     term flags = argv[1];
     VALIDATE_VALUE(flags, term_is_list);
     int posix_flags = O_NONBLOCK; // Always be non-blocking
+#if defined(O_BINARY)
+    posix_flags |= O_BINARY;
+#elif defined(_O_BINARY)
+    posix_flags |= _O_BINARY;
+#endif
     while (term_is_nonempty_list(flags)) {
         term flag = term_get_list_head(flags);
         VALIDATE_VALUE(flag, term_is_atom);

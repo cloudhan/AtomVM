@@ -15,6 +15,7 @@
 #include "posix_compat/unistd.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -34,37 +35,86 @@ int ftruncate(int fd, off_t length)
     return 0;
 }
 
-/* Not atomic; sufficient for AtomVM tests and single-threaded file use. */
 ssize_t pread(int fd, void *buf, size_t count, off_t offset)
 {
-    off_t cur = lseek(fd, 0, SEEK_CUR);
-    if (cur < 0) {
+    HANDLE h = (HANDLE) _get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
         return -1;
     }
-    if (lseek(fd, offset, SEEK_SET) < 0) {
+    if (offset < 0) {
+        errno = EINVAL;
         return -1;
     }
-    ssize_t n = read(fd, buf, (unsigned int) count);
-    int saved = errno;
-    (void) lseek(fd, cur, SEEK_SET);
-    errno = saved;
-    return n;
+    if (count == 0) {
+        return 0;
+    }
+    DWORD bytes_to_read = (DWORD) (count > MAXDWORD ? MAXDWORD : count);
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD) ((uint64_t) offset & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD) ((uint64_t) offset >> 32);
+    DWORD bytes_read = 0;
+    if (!ReadFile(h, buf, bytes_to_read, &bytes_read, &ov)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_HANDLE_EOF) {
+            return 0;
+        }
+        switch (err) {
+            case ERROR_ACCESS_DENIED:
+                errno = EACCES;
+                break;
+            case ERROR_INVALID_HANDLE:
+                errno = EBADF;
+                break;
+            default:
+                errno = EIO;
+                break;
+        }
+        return -1;
+    }
+    return (ssize_t) bytes_read;
 }
 
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset)
 {
-    off_t cur = lseek(fd, 0, SEEK_CUR);
-    if (cur < 0) {
+    HANDLE h = (HANDLE) _get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
         return -1;
     }
-    if (lseek(fd, offset, SEEK_SET) < 0) {
+    if (offset < 0) {
+        errno = EINVAL;
         return -1;
     }
-    ssize_t n = write(fd, buf, (unsigned int) count);
-    int saved = errno;
-    (void) lseek(fd, cur, SEEK_SET);
-    errno = saved;
-    return n;
+    if (count == 0) {
+        return 0;
+    }
+    DWORD bytes_to_write = (DWORD) (count > MAXDWORD ? MAXDWORD : count);
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD) ((uint64_t) offset & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD) ((uint64_t) offset >> 32);
+    DWORD bytes_written = 0;
+    if (!WriteFile(h, buf, bytes_to_write, &bytes_written, &ov)) {
+        DWORD err = GetLastError();
+        switch (err) {
+            case ERROR_ACCESS_DENIED:
+                errno = EACCES;
+                break;
+            case ERROR_INVALID_HANDLE:
+                errno = EBADF;
+                break;
+            case ERROR_DISK_FULL:
+                errno = ENOSPC;
+                break;
+            default:
+                errno = EIO;
+                break;
+        }
+        return -1;
+    }
+    return (ssize_t) bytes_written;
 }
 
 struct DIR
