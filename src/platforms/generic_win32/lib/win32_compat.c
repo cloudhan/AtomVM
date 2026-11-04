@@ -13,12 +13,10 @@
 
 #include "utils.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,18 +135,31 @@ static const wchar_t *iana_to_windows_tz_key(const char *iana)
     return NULL;
 }
 
+static SRWLOCK tz_cache_lock = SRWLOCK_INIT;
+static DYNAMIC_TIME_ZONE_INFORMATION cached_dtzi;
+static bool tz_cache_valid = false;
+
 static bool find_dynamic_tz(const wchar_t *key, DYNAMIC_TIME_ZONE_INFORMATION *out)
 {
+    AcquireSRWLockShared(&tz_cache_lock);
+    if (tz_cache_valid && _wcsicmp(cached_dtzi.TimeZoneKeyName, key) == 0) {
+        *out = cached_dtzi;
+        ReleaseSRWLockShared(&tz_cache_lock);
+        return true;
+    }
+    ReleaseSRWLockShared(&tz_cache_lock);
+
     DYNAMIC_TIME_ZONE_INFORMATION dtzi;
     for (DWORD i = 0;; i++) {
         DWORD rc = EnumDynamicTimeZoneInformation(i, &dtzi);
-        if (rc == ERROR_NO_MORE_ITEMS) {
-            break;
-        }
-        if (rc != ERROR_SUCCESS) {
+        if (rc == ERROR_NO_MORE_ITEMS || rc != ERROR_SUCCESS) {
             break;
         }
         if (_wcsicmp(dtzi.TimeZoneKeyName, key) == 0) {
+            AcquireSRWLockExclusive(&tz_cache_lock);
+            cached_dtzi = dtzi;
+            tz_cache_valid = true;
+            ReleaseSRWLockExclusive(&tz_cache_lock);
             *out = dtzi;
             return true;
         }
@@ -163,13 +174,14 @@ static void filetime_to_systemtime_utc(const FILETIME *ft, SYSTEMTIME *st)
 
 static bool time_t_to_systemtime_utc(time_t t, SYSTEMTIME *st)
 {
-    /* Unix epoch FILETIME (100ns ticks). */
-    static const uint64_t kEpochDiff = 116444736000000000ULL;
-    ULARGE_INTEGER uli;
-    if (t < 0) {
+    /* Unix epoch FILETIME (100ns ticks). FILETIME starts Jan 1 1601 UTC. */
+    static const int64_t kEpochDiff = 116444736000000000LL;
+    int64_t ticks = (int64_t) t * 10000000LL + kEpochDiff;
+    if (ticks < 0) {
         return false;
     }
-    uli.QuadPart = kEpochDiff + (uint64_t) t * 10000000ULL;
+    ULARGE_INTEGER uli;
+    uli.QuadPart = (ULONGLONG) ticks;
     FILETIME ft;
     ft.dwLowDateTime = uli.LowPart;
     ft.dwHighDateTime = uli.HighPart;
@@ -177,11 +189,21 @@ static bool time_t_to_systemtime_utc(time_t t, SYSTEMTIME *st)
     return true;
 }
 
+static inline bool is_leap_year(int year)
+{
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
 static bool systemtime_to_tm(const SYSTEMTIME *st, struct tm *out)
 {
-    if (st->wYear < 1900) {
+    if (st->wYear < 1900 || st->wMonth < 1 || st->wMonth > 12) {
         return false;
     }
+    static const int days_before_month[2][12] = {
+        { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 },
+        { 0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335 }
+    };
+    int leap = is_leap_year((int) st->wYear) ? 1 : 0;
     out->tm_year = (int) st->wYear - 1900;
     out->tm_mon = (int) st->wMonth - 1;
     out->tm_mday = (int) st->wDay;
@@ -189,7 +211,7 @@ static bool systemtime_to_tm(const SYSTEMTIME *st, struct tm *out)
     out->tm_min = (int) st->wMinute;
     out->tm_sec = (int) st->wSecond;
     out->tm_wday = (int) st->wDayOfWeek;
-    out->tm_yday = 0; /* not required by erlang:localtime/1 */
+    out->tm_yday = days_before_month[leap][st->wMonth - 1] + ((int) st->wDay - 1);
     out->tm_isdst = -1;
     return true;
 }

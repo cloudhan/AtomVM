@@ -1984,10 +1984,7 @@ static struct tm *tzstr_localtime_r(
      * Time Zone conversion for named zones; system localtime for default.
      */
     if (tzstr) {
-        SMP_SPINLOCK_LOCK(&global->env_spinlock);
-        localtime = win32_localtime_tz(timer, result, tzstr);
-        SMP_SPINLOCK_UNLOCK(&global->env_spinlock);
-        return localtime;
+        return win32_localtime_tz(timer, result, tzstr);
     }
 #endif
 
