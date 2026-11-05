@@ -1,0 +1,13 @@
+module(
+    name = "atomvm",
+    version = "0.8.0",
+)
+
+bazel_dep(name = "platforms", version = "1.0.0")
+bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "rules_shell", version = "0.6.1")
+bazel_dep(name = "zlib", version = "1.3.1.bcr.5")
+
+# TODO: Replace system repository discovery with hermetic Erlang OTP and Elixir toolchains.
+system_deps = use_extension("//bazel:system_repos.bzl", "system_deps_extension")
+use_repo(system_deps, "system_erlang", "system_elixir")

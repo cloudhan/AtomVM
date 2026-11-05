@@ -1,0 +1,47 @@
+load("//bazel:atomvm.bzl", "atomvm_binary", "avm_bundle")
+load("//bazel:elixir.bzl", "elixir_library")
+load("//bazel:erlang.bzl", "erlang_library")
+
+package(default_visibility = ["//visibility:public"])
+
+# Erlang Hello World example
+erlang_library(
+    name = "hello_world_lib",
+    srcs = ["erlang/hello_world.erl"],
+)
+
+avm_bundle(
+    name = "hello_world_avm",
+    start_module = "hello_world",
+    deps = [
+        ":hello_world_lib",
+        "//libs:atomvmlib",
+    ],
+)
+
+atomvm_binary(
+    name = "hello_world",
+    bundle = ":hello_world_avm",
+)
+
+# Elixir Hello World example (using external system Elixir beam deps)
+elixir_library(
+    name = "elixir_hello_world_lib",
+    srcs = ["elixir/HelloWorld.ex"],
+)
+
+avm_bundle(
+    name = "elixir_hello_world_avm",
+    start_module = "Elixir.HelloWorld",
+    beams = ["@system_elixir//:elixir_beams"],
+    deps = [
+        ":elixir_hello_world_lib",
+        "//libs:atomvmlib",
+        "//libs:exavmlib_console",
+    ],
+)
+
+atomvm_binary(
+    name = "elixir_hello_world",
+    bundle = ":elixir_hello_world_avm",
+)

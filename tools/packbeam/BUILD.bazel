@@ -1,0 +1,18 @@
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "packbeam",
+    "packbeam.cmd",
+    "packbeam.sh",
+])
+
+sh_binary(
+    name = "packbeam_tool",
+    srcs = select({
+        "@platforms//os:windows": ["packbeam.cmd"],
+        "//conditions:default": ["packbeam.sh"],
+    }),
+    data = ["packbeam"],
+)

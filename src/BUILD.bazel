@@ -1,0 +1,28 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_binary(
+    name = "AtomVM",
+    srcs = select({
+        "@platforms//os:windows": ["platforms/generic_win32/main.c"],
+        "//conditions:default": ["platforms/generic_unix/main.c"],
+    }),
+    copts = select({
+        "@platforms//os:windows": [
+            "/std:c11",
+            "/W3",
+            "_CRT_SECURE_NO_WARNINGS",
+        ],
+        "//conditions:default": ["-std=c11", "-Wall"],
+    }),
+    deps = [
+        "//src/libAtomVM",
+    ] + select({
+        "@platforms//os:windows": [
+            "//src/platforms/generic_win32/lib:platform_win32",
+            "//src/platforms/generic_win32/lib:platform_headers",
+        ],
+        "//conditions:default": [],
+    }),
+)

@@ -1,0 +1,63 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "platform_headers",
+    hdrs = glob([
+        "*.h",
+        "*.def",
+        "posix_compat/*.h",
+    ]),
+    includes = [
+        ".",
+        "posix_compat",
+    ],
+)
+
+cc_library(
+    name = "platform_win32",
+    srcs = [
+        "mapped_file.c",
+        "otp_socket_platform.c",
+        "platform_defaultatoms.c",
+        "platform_nifs.c",
+        "platform_process.c",
+        "smp.c",
+        "socket_driver.c",
+        "sys.c",
+        "win32_compat.c",
+        "win32_posix.c",
+        "//src/libAtomVM:inet.c",
+        "//src/libAtomVM:otp_net.c",
+        "//src/libAtomVM:otp_socket.c",
+    ],
+    hdrs = glob([
+        "*.h",
+        "*.def",
+        "posix_compat/*.h",
+    ]),
+    includes = [
+        ".",
+        "posix_compat",
+    ],
+    defines = [
+        "AVM_NO_JIT",
+        "WIN32_LEAN_AND_MEAN",
+        "_CRT_SECURE_NO_WARNINGS",
+        "HAVE_SOCKET=1",
+        "HAVE_SELECT=1",
+        "HAVE_GETHOSTNAME=1",
+        "HAVE_PLATFORM_PROCESS=1",
+    ],
+    copts = ["/std:c11"],
+    linkopts = [
+        "ws2_32.lib",
+        "mswsock.lib",
+        "advapi32.lib",
+    ],
+    deps = [
+        "//src/libAtomVM",
+        ":platform_headers",
+    ],
+)

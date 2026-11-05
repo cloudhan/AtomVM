@@ -1,0 +1,40 @@
+load("//bazel:atomvm.bzl", "avm_bundle")
+load("//bazel:elixir.bzl", "elixir_library")
+load("//bazel:erlang.bzl", "erlang_library")
+
+package(default_visibility = ["//visibility:public"])
+
+erlang_library(
+    name = "estdlib",
+    srcs = glob(["estdlib/src/*.erl"]),
+    includes = glob([
+        "include/*.hrl",
+        "estdlib/src/*.hrl",
+    ]),
+)
+
+erlang_library(
+    name = "eavmlib",
+    srcs = glob(["eavmlib/src/*.erl"]),
+    includes = glob([
+        "include/*.hrl",
+    ]),
+    deps = [":estdlib"],
+)
+
+avm_bundle(
+    name = "atomvmlib",
+    deps = [
+        ":estdlib",
+        ":eavmlib",
+    ],
+)
+
+elixir_library(
+    name = "exavmlib_console",
+    srcs = [
+        "exavmlib/lib/AVMPort.ex",
+        "exavmlib/lib/Console.ex",
+    ],
+)
+
