@@ -516,6 +516,15 @@ term globalcontext_existing_term_from_atom_string(GlobalContext *glb, AtomString
 int globalcontext_insert_module(GlobalContext *global, Module *module);
 
 /**
+ * @brief Deletes a module from the modules table by atom index.
+ *
+ * @param global the global context.
+ * @param module_name_atom the module name atom index.
+ * @returns true if a loaded module was found and removed, otherwise false.
+ */
+bool globalcontext_delete_module(GlobalContext *global, atom_index_t module_name_atom);
+
+/**
  * @brief Get a module by index.
  *
  * @details Safely retrieve the module by index considering the table can be

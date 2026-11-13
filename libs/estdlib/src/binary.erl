@@ -27,14 +27,20 @@
 
 -export([
     at/2,
+    bin_to_list/1, bin_to_list/2, bin_to_list/3,
+    compile_pattern/1,
     copy/1, copy/2,
     decode_hex/1,
     encode_hex/1, encode_hex/2,
+    first/1,
+    last/1,
     list_to_bin/1,
     longest_common_prefix/1,
-    part/3,
+    part/2, part/3,
+    referenced_byte_size/1,
     split/2, split/3,
     match/2, match/3,
+    matches/2, matches/3,
     replace/3, replace/4
 ]).
 
@@ -231,3 +237,54 @@ replace(_Binary, _Pattern, _Replacement) ->
 ) -> binary().
 replace(_Binary, _Pattern, _Replacement, _Options) ->
     erlang:nif_error(undefined).
+
+compile_pattern(Pattern) ->
+    Pattern.
+
+first(<<B:8, _/binary>>) ->
+    B;
+first(<<>>) ->
+    erlang:error(badarg).
+
+last(Subject) when is_binary(Subject), byte_size(Subject) > 0 ->
+    ?MODULE:at(Subject, byte_size(Subject) - 1);
+last(_) ->
+    erlang:error(badarg).
+
+part(Subject, {Pos, Len}) ->
+    ?MODULE:part(Subject, Pos, Len).
+
+bin_to_list(Subject) when is_binary(Subject) ->
+    binary_to_list(Subject).
+
+bin_to_list(Subject, {Pos, Len}) ->
+    bin_to_list(Subject, Pos, Len).
+
+bin_to_list(Subject, Pos, Len) ->
+    binary_to_list(?MODULE:part(Subject, Pos, Len)).
+
+referenced_byte_size(Binary) when is_binary(Binary) ->
+    byte_size(Binary).
+
+matches(Subject, Pattern) ->
+    matches(Subject, Pattern, []).
+
+matches(Subject, Pattern, Options) when is_binary(Subject), is_list(Options) ->
+    {Start, Len} =
+        case lists:keyfind(scope, 1, Options) of
+            {scope, {S, L}} -> {S, L};
+            false -> {0, byte_size(Subject)}
+        end,
+    matches_loop(Subject, Pattern, Start, Start + Len, []).
+
+matches_loop(_Subject, _Pattern, Pos, EndPos, Acc) when Pos >= EndPos ->
+    lists:reverse(Acc);
+matches_loop(Subject, Pattern, Pos, EndPos, Acc) ->
+    case ?MODULE:match(Subject, Pattern, [{scope, {Pos, EndPos - Pos}}]) of
+        nomatch ->
+            lists:reverse(Acc);
+        {MStart, MLen} when MLen > 0 ->
+            matches_loop(Subject, Pattern, MStart + MLen, EndPos, [{MStart, MLen} | Acc]);
+        {MStart, 0} ->
+            matches_loop(Subject, Pattern, MStart + 1, EndPos, [{MStart, 0} | Acc])
+    end.

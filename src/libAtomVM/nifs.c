@@ -236,6 +236,7 @@ static term nif_ets_update_counter(Context *ctx, int argc, term argv[]);
 static term nif_ets_take(Context *ctx, int argc, term argv[]);
 static term nif_ets_delete(Context *ctx, int argc, term argv[]);
 static term nif_ets_delete_object(Context *ctx, int argc, term argv[]);
+static term nif_ets_tab2list(Context *ctx, int argc, term argv[]);
 static term nif_erlang_pid_to_list(Context *ctx, int argc, term argv[]);
 static term nif_erlang_port_to_list(Context *ctx, int argc, term argv[]);
 static term nif_erlang_ref_to_list(Context *ctx, int argc, term argv[]);
@@ -267,6 +268,7 @@ static term nif_code_load_abs(Context *ctx, int argc, term argv[]);
 static term nif_code_load_binary(Context *ctx, int argc, term argv[]);
 static term nif_code_ensure_loaded(Context *ctx, int argc, term argv[]);
 static term nif_code_get_object_code(Context *ctx, int argc, term argv[]);
+static term nif_code_delete(Context *ctx, int argc, term argv[]);
 static term nif_code_server_is_loaded(Context *ctx, int argc, term argv[]);
 static term nif_code_server_resume(Context *ctx, int argc, term argv[]);
 #ifndef AVM_NO_JIT
@@ -799,6 +801,11 @@ static const struct Nif ets_delete_object_nif = {
     .nif_ptr = nif_ets_delete_object
 };
 
+static const struct Nif ets_tab2list_nif = {
+    .base.type = NIFFunctionType,
+    .nif_ptr = nif_ets_tab2list
+};
+
 static const struct Nif atomvm_add_avm_pack_binary_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_atomvm_add_avm_pack_binary
@@ -867,6 +874,11 @@ static const struct Nif code_ensure_loaded_nif = {
 static const struct Nif code_get_object_code_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_code_get_object_code
+};
+
+static const struct Nif code_delete_nif = {
+    .base.type = NIFFunctionType,
+    .nif_ptr = nif_code_delete
 };
 
 static const struct Nif code_server_is_loaded_nif = {
@@ -3044,6 +3056,14 @@ static term nif_erlang_display_string(Context *ctx, int argc, term argv[])
 // process_flag/3 work on a subset of flags, target is locked.
 static term nif_erlang_process_flag_3(Context *ctx, Context *target, term flag, term value)
 {
+    if (flag == ERROR_HANDLER_ATOM) {
+        if (UNLIKELY(!term_is_atom(value))) {
+            RAISE_ERROR(BADARG_ATOM);
+        }
+        term prev = target->error_handler;
+        target->error_handler = value;
+        return prev;
+    }
 #ifdef ENABLE_ADVANCED_TRACE
     if (flag == globalcontext_make_atom(ctx->global, trace_calls_atom)) {
         if (value == TRUE_ATOM) {
@@ -4492,6 +4512,30 @@ static term nif_ets_delete_object(Context *ctx, int argc, term argv[])
             return TRUE_ATOM;
         case EtsBadAccess:
         case EtsBadEntry:
+            RAISE_ERROR(BADARG_ATOM);
+        case EtsAllocationError:
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        default:
+            UNREACHABLE();
+    }
+}
+
+static term nif_ets_tab2list(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+
+    term name_or_ref = argv[0];
+
+    VALIDATE_VALUE(name_or_ref, is_ets_table_id);
+
+    term ret = term_invalid_term();
+
+    ets_result_t result = ets_tab2list_maybe_gc(name_or_ref, &ret, ctx);
+
+    switch (result) {
+        case EtsOk:
+            return ret;
+        case EtsBadAccess:
             RAISE_ERROR(BADARG_ATOM);
         case EtsAllocationError:
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
@@ -6081,6 +6125,9 @@ static term nif_code_all_loaded(Context *ctx, int argc, term argv[])
 
     for (int ix = 0; ix < loaded_modules_count; ix++) {
         Module *module = globalcontext_get_module_by_index(ctx->global, ix);
+        if (IS_NULL_PTR(module)) {
+            continue;
+        }
         term module_tuple = term_alloc_tuple(2, &ctx->heap);
         term_put_tuple_element(module_tuple, 0, module_get_name(module));
         term_put_tuple_element(module_tuple, 1, UNDEFINED_ATOM);
@@ -6308,7 +6355,23 @@ static term nif_code_ensure_loaded(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    Module *found_module = globalcontext_get_module(ctx->global, term_to_atom_index(module_atom));
+    atom_index_t module_name_atom = term_to_atom_index(module_atom);
+    Module *found_module = (Module *) valueshashtable_get_value(ctx->global->modules_table, module_name_atom, TO_VALUESHASHTABLE_VALUE(NULL));
+    if (!found_module) {
+        size_t module_name_len;
+        const uint8_t *module_name = atom_table_get_atom_string(ctx->global->atom_table, module_name_atom, &module_name_len);
+        char *module_file_name = malloc(module_name_len + 6);
+        if (!IS_NULL_PTR(module_file_name)) {
+            memcpy(module_file_name, module_name, module_name_len);
+            memcpy(module_file_name + module_name_len, ".beam", 6);
+            found_module = globalcontext_load_module_from_avm(ctx->global, module_file_name);
+            if (found_module && globalcontext_insert_module(ctx->global, found_module) < 0) {
+                module_destroy(found_module);
+                found_module = NULL;
+            }
+            free(module_file_name);
+        }
+    }
 
     if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
@@ -6325,6 +6388,19 @@ static term nif_code_ensure_loaded(Context *ctx, int argc, term argv[])
     }
 
     return result;
+}
+
+static term nif_code_delete(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+
+    term module_atom = argv[0];
+    if (UNLIKELY(!term_is_atom(module_atom))) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+
+    bool deleted = globalcontext_delete_module(ctx->global, term_to_atom_index(module_atom));
+    return deleted ? TRUE_ATOM : FALSE_ATOM;
 }
 
 static term nif_code_get_object_code(Context *ctx, int argc, term argv[])
@@ -6590,6 +6666,9 @@ static term nif_erlang_loaded(Context *ctx, int argc, term argv[])
 
     for (int ix = 0; ix < loaded_modules_count; ix++) {
         Module *module = globalcontext_get_module_by_index(ctx->global, ix);
+        if (IS_NULL_PTR(module)) {
+            continue;
+        }
         result = term_list_prepend(module_get_name(module), result, &ctx->heap);
     }
 

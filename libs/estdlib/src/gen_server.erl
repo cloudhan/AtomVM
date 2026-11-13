@@ -47,7 +47,8 @@
     stop/1, stop/3,
     call/2, call/3,
     cast/2,
-    reply/2
+    reply/2,
+    enter_loop/3, enter_loop/4, enter_loop/5
 ]).
 
 -export([init_it/4, init_it/5]).
@@ -454,6 +455,21 @@ cast(ServerRef, Request) ->
 -spec reply(From :: from(), Reply :: term()) -> term().
 reply(From, Reply) ->
     gen:reply(From, Reply).
+
+enter_loop(Mod, _Options, State) ->
+    enter_loop(Mod, _Options, State, infinity).
+
+enter_loop(Mod, _Options, State, Timeout) when is_integer(Timeout); Timeout =:= infinity; is_tuple(Timeout) ->
+    Parent = case get('$ancestors') of
+        [P | _] -> P;
+        _ -> self()
+    end,
+    system_continue(Parent, [], #state{name = undefined, mod = Mod, mod_state = State, timeout = Timeout});
+enter_loop(Mod, _Options, State, _ServerName) ->
+    enter_loop(Mod, _Options, State, infinity).
+
+enter_loop(Mod, _Options, State, _ServerName, Timeout) ->
+    enter_loop(Mod, _Options, State, Timeout).
 
 %%
 %% Internal operations

@@ -156,6 +156,7 @@ struct Context
     void *platform_data;
 
     term group_leader;
+    term error_handler;
 
     term exit_reason;
 

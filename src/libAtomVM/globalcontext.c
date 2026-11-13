@@ -29,9 +29,11 @@
 #include "context.h"
 #include "defaultatoms.h"
 #include "erl_nif_priv.h"
+#include "exportedfunction.h"
 #include "interop.h"
 #include "list.h"
 #include "mailbox.h"
+#include "module.h"
 #include "otp_crypto.h"
 #include "posix_nifs.h"
 #include "refc_binary.h"
@@ -259,7 +261,9 @@ COLD_FUNC void globalcontext_destroy(GlobalContext *glb)
 
     int module_index = glb->loaded_modules_count;
     for (int i = 0; i < module_index; i++) {
-        module_destroy(glb->modules_by_index[i]);
+        if (glb->modules_by_index[i] != NULL) {
+            module_destroy(glb->modules_by_index[i]);
+        }
     }
 
     struct ListHead *open_avm_packs = synclist_nolock(&glb->avmpack_data);
@@ -673,13 +677,75 @@ term globalcontext_existing_term_from_atom_string(GlobalContext *glb, AtomString
         glb, atom_string_data(atom_string), atom_string_len(atom_string));
 }
 
+static void globalcontext_invalidate_module_imports(GlobalContext *global, Module *old_module)
+{
+    for (int i = 0; i < global->loaded_modules_count; i++) {
+        Module *m = global->modules_by_index[i];
+        if (IS_NULL_PTR(m) || IS_NULL_PTR(m->import_table) || IS_NULL_PTR(m->imported_funcs)) {
+            continue;
+        }
+        SMP_MODULE_LOCK(m);
+        const uint8_t *table_data = (const uint8_t *) m->import_table;
+        int functions_count = READ_32_UNALIGNED(table_data + 8);
+        for (int j = 0; j < functions_count; j++) {
+            const struct ExportedFunction *func = m->imported_funcs[j];
+            if (IS_NULL_PTR(func)) {
+                continue;
+            }
+            if (func->type == ModuleFunction
+#ifndef AVM_NO_JIT
+                || func->type == ModuleNativeFunction
+#endif
+            ) {
+                const struct ModuleFunction *mfunc = EXPORTED_FUNCTION_TO_MODULE_FUNCTION(func);
+                if (mfunc->target == old_module) {
+                    int local_module_atom_index = READ_32_UNALIGNED(table_data + j * 12 + 12);
+                    int local_function_atom_index = READ_32_UNALIGNED(table_data + j * 12 + 4 + 12);
+                    uint32_t arity = READ_32_UNALIGNED(table_data + j * 12 + 8 + 12);
+                    struct UnresolvedFunctionCall *unresolved = malloc(sizeof(struct UnresolvedFunctionCall));
+                    if (!IS_NULL_PTR(unresolved)) {
+                        unresolved->base.type = UnresolvedFunctionCall;
+                        unresolved->module_atom_index = m->local_atoms_to_global_table[local_module_atom_index];
+                        unresolved->function_atom_index = m->local_atoms_to_global_table[local_function_atom_index];
+                        unresolved->arity = arity;
+                        m->imported_funcs[j] = &unresolved->base;
+                        free((void *) mfunc);
+                    }
+                }
+            }
+        }
+        SMP_MODULE_UNLOCK(m);
+    }
+}
+
 int globalcontext_insert_module(GlobalContext *global, Module *module)
 {
     term module_name = module_get_name(module);
+    atom_index_t mod_atom = term_to_atom_index(module_name);
     SMP_RWLOCK_WRLOCK(global->modules_lock);
-    if (!valueshashtable_insert(global->modules_table, term_to_atom_index(module_name), TO_VALUESHASHTABLE_VALUE(module))) {
+    Module *old_module = (Module *) valueshashtable_get_value(global->modules_table, mod_atom, TO_VALUESHASHTABLE_VALUE(NULL));
+    if (!valueshashtable_insert(global->modules_table, mod_atom, TO_VALUESHASHTABLE_VALUE(module))) {
         SMP_RWLOCK_UNLOCK(global->modules_lock);
         return -1;
+    }
+
+    if (!IS_NULL_PTR(old_module)) {
+        int module_index = old_module->module_index;
+        old_module->module_index = -1;
+        module->module_index = module_index;
+        global->modules_by_index[module_index] = module;
+        globalcontext_invalidate_module_imports(global, old_module);
+        SMP_RWLOCK_UNLOCK(global->modules_lock);
+        return module_index;
+    }
+
+    for (int i = 0; i < global->loaded_modules_count; i++) {
+        if (IS_NULL_PTR(global->modules_by_index[i])) {
+            module->module_index = i;
+            global->modules_by_index[i] = module;
+            SMP_RWLOCK_UNLOCK(global->modules_lock);
+            return i;
+        }
     }
 
     int module_index = global->loaded_modules_count;
@@ -705,6 +771,25 @@ int globalcontext_insert_module(GlobalContext *global, Module *module)
     SMP_RWLOCK_UNLOCK(global->modules_lock);
 
     return module_index;
+}
+
+bool globalcontext_delete_module(GlobalContext *global, atom_index_t module_name_atom)
+{
+    SMP_RWLOCK_WRLOCK(global->modules_lock);
+    Module *old_module = (Module *) valueshashtable_get_value(global->modules_table, module_name_atom, TO_VALUESHASHTABLE_VALUE(NULL));
+    if (IS_NULL_PTR(old_module)) {
+        SMP_RWLOCK_UNLOCK(global->modules_lock);
+        return false;
+    }
+    valueshashtable_insert(global->modules_table, module_name_atom, TO_VALUESHASHTABLE_VALUE(NULL));
+    int module_index = old_module->module_index;
+    if (module_index >= 0 && module_index < global->loaded_modules_count) {
+        global->modules_by_index[module_index] = NULL;
+    }
+    old_module->module_index = -1;
+    globalcontext_invalidate_module_imports(global, old_module);
+    SMP_RWLOCK_UNLOCK(global->modules_lock);
+    return true;
 }
 
 Module *globalcontext_load_module_from_avm(GlobalContext *global, const char *module_name)

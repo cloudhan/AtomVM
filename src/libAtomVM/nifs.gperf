@@ -176,6 +176,7 @@ ets:update_counter/4, &ets_update_counter_nif
 ets:delete/1, &ets_delete_nif
 ets:delete/2, &ets_delete_nif
 ets:delete_object/2, &ets_delete_object_nif
+ets:tab2list/1, &ets_tab2list_nif
 atomvm:add_avm_pack_binary/2, &atomvm_add_avm_pack_binary_nif
 atomvm:add_avm_pack_file/2, &atomvm_add_avm_pack_file_nif
 atomvm:close_avm_pack/2, &atomvm_close_avm_pack_nif
@@ -216,6 +217,7 @@ code:all_available/0, &code_all_available_nif
 code:all_loaded/0, &code_all_loaded_nif
 code:ensure_loaded/1, &code_ensure_loaded_nif
 code:get_object_code/1, &code_get_object_code_nif
+code:delete/1, &code_delete_nif
 code_server:is_loaded/1, &code_server_is_loaded_nif
 code_server:resume/2, &code_server_resume_nif
 code_server:code_chunk/1, IF_HAVE_JIT(&code_server_code_chunk_nif)

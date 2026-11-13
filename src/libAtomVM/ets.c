@@ -225,6 +225,66 @@ ets_result_t ets_lookup_maybe_gc(term name_or_ref, term key, term *ret, Context 
     return result;
 }
 
+ets_result_t ets_tab2list_maybe_gc(term name_or_ref, term *ret, Context *ctx)
+{
+    assert(ret != NULL);
+
+    struct EtsTable *table = get_table(
+        &ctx->global->ets,
+        name_or_ref,
+        ctx->process_id,
+        TableAccessRead);
+
+    if (table == NULL) {
+        return EtsBadAccess;
+    }
+
+    size_t count = 0;
+    size_t elements_size = 0;
+    for (size_t b = 0; b < ETS_MULTIMAP_NUM_BUCKETS; b++) {
+        struct EtsMultimapNode *node = table->multimap->buckets[b];
+        while (node != NULL) {
+            struct EtsMultimapEntry *entry = node->entries;
+            while (entry != NULL) {
+                elements_size += memory_estimate_usage(entry->tuple);
+                count++;
+                entry = entry->next;
+            }
+            node = node->next;
+        }
+    }
+
+    if (count == 0) {
+        *ret = term_nil();
+        SMP_UNLOCK(table);
+        return EtsOk;
+    }
+
+    elements_size += count * CONS_SIZE;
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, elements_size, 0, NULL, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        SMP_UNLOCK(table);
+        return EtsAllocationError;
+    }
+
+    term list = term_nil();
+    for (size_t b = 0; b < ETS_MULTIMAP_NUM_BUCKETS; b++) {
+        struct EtsMultimapNode *node = table->multimap->buckets[b];
+        while (node != NULL) {
+            struct EtsMultimapEntry *entry = node->entries;
+            while (entry != NULL) {
+                term copied = memory_copy_term_tree(&ctx->heap, entry->tuple);
+                list = term_list_prepend(copied, list, &ctx->heap);
+                entry = entry->next;
+            }
+            node = node->next;
+        }
+    }
+
+    *ret = list;
+    SMP_UNLOCK(table);
+    return EtsOk;
+}
+
 ets_result_t ets_lookup_element_maybe_gc(term name_or_ref, term key, size_t index, term *ret, Context *ctx)
 {
     assert(ret != NULL);

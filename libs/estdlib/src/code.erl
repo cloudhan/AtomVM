@@ -32,7 +32,10 @@
     ensure_loaded/1,
     which/1,
     is_loaded/1,
-    get_object_code/1
+    get_object_code/1,
+    delete/1,
+    purge/1,
+    soft_purge/1
 ]).
 
 %%-----------------------------------------------------------------------------
@@ -147,3 +150,12 @@ which(Module) ->
     Module :: atom(), Binary :: binary(), Filename :: string().
 get_object_code(_Module) ->
     erlang:nif_error(undefined).
+
+delete(_Module) ->
+    erlang:nif_error(undefined).
+
+purge(_Module) ->
+    false.
+
+soft_purge(_Module) ->
+    true.

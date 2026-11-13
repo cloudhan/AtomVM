@@ -39,7 +39,16 @@
     take/2,
     delete/1,
     delete/2,
-    delete_object/2
+    delete_object/2,
+    select/2,
+    select/3,
+    select_count/2,
+    select_delete/2,
+    match/2,
+    match_object/2,
+    match_delete/2,
+    tab2list/1,
+    info/2
 ]).
 
 -export_type([
@@ -290,3 +299,292 @@ delete(_Table, _Key) ->
 -spec delete_object(Table :: table(), Object :: tuple()) -> true.
 delete_object(_Table, _Object) ->
     erlang:nif_error(undefined).
+
+tab2list(_Table) ->
+    erlang:nif_error(undefined).
+
+info(Table, size) ->
+    length(safe_tab2list(Table));
+info(_Table, memory) ->
+    0;
+info(_Table, type) ->
+    set;
+info(_Table, keypos) ->
+    1;
+info(_Table, protection) ->
+    public;
+info(_Table, _Item) ->
+    undefined.
+
+select(Table, MatchSpec) when is_list(MatchSpec) ->
+    lists:flatmap(fun(Clause) -> select_clause(Table, Clause) end, MatchSpec).
+
+select(Table, MatchSpec, Limit) when is_list(MatchSpec), is_integer(Limit), Limit > 0 ->
+    case select(Table, MatchSpec) of
+        [] ->
+            '$end_of_table';
+        Results ->
+            {lists:sublist(Results, Limit), '$end_of_table'}
+    end.
+
+select_count(Table, MatchSpec) when is_list(MatchSpec) ->
+    Results = select(Table, MatchSpec),
+    length([R || R <- Results, R =:= true]).
+
+select_delete(Table, MatchSpec) when is_list(MatchSpec) ->
+    lists:foldl(
+        fun({HeadPat, Guards, Body}, Acc) ->
+            Candidates = candidate_tuples(Table, HeadPat),
+            lists:foldl(
+                fun(Tuple, Count) ->
+                    case match_pat(HeadPat, Tuple, #{}) of
+                        {ok, Bindings} ->
+                            case eval_guards(Guards, Tuple, Bindings) andalso
+                                 eval_body(Body, Tuple, Bindings) =:= true of
+                                true ->
+                                    delete_object(Table, Tuple),
+                                    Count + 1;
+                                false ->
+                                    Count
+                            end;
+                        error ->
+                            Count
+                    end
+                end,
+                Acc,
+                Candidates
+            )
+        end,
+        0,
+        MatchSpec
+    ).
+
+match(Table, Pattern) ->
+    Vars = lists:usort(extract_vars(Pattern, [])),
+    Body = [[V || V <- Vars]],
+    select(Table, [{Pattern, [], Body}]).
+
+match_object(Table, Pattern) ->
+    select(Table, [{Pattern, [], ['$_']}]).
+
+match_delete(Table, Pattern) ->
+    select_delete(Table, [{Pattern, [], [true]}]),
+    true.
+
+select_clause(Table, {HeadPat, Guards, Body}) ->
+    Candidates = candidate_tuples(Table, HeadPat),
+    lists:foldr(
+        fun(Tuple, Acc) ->
+            case match_pat(HeadPat, Tuple, #{}) of
+                {ok, Bindings} ->
+                    case eval_guards(Guards, Tuple, Bindings) of
+                        true ->
+                            [eval_body(Body, Tuple, Bindings) | Acc];
+                        false ->
+                            Acc
+                    end;
+                error ->
+                    Acc
+            end
+        end,
+        [],
+        Candidates
+    ).
+
+candidate_tuples(Table, HeadPat) when is_tuple(HeadPat) andalso tuple_size(HeadPat) >= 1 ->
+    KeyPat = element(1, HeadPat),
+    case is_ground_pat(KeyPat) of
+        true ->
+            try lookup(Table, KeyPat) of
+                Tuples when is_list(Tuples) -> Tuples
+            catch
+                _:_ -> []
+            end;
+        false ->
+            safe_tab2list(Table)
+    end;
+candidate_tuples(Table, _HeadPat) ->
+    safe_tab2list(Table).
+
+safe_tab2list(Table) ->
+    try ?MODULE:tab2list(Table) of
+        L when is_list(L) -> L
+    catch
+        _:_ -> []
+    end.
+
+is_ground_pat('_') ->
+    false;
+is_ground_pat(Atom) when is_atom(Atom) ->
+    not is_match_var(Atom);
+is_ground_pat(Tuple) when is_tuple(Tuple) ->
+    is_ground_list(tuple_to_list(Tuple));
+is_ground_pat(List) when is_list(List) ->
+    is_ground_list(List);
+is_ground_pat(_) ->
+    true.
+
+is_ground_list([]) ->
+    true;
+is_ground_list([H | T]) ->
+    is_ground_pat(H) andalso is_ground_pat(T);
+is_ground_list(Improper) ->
+    is_ground_pat(Improper).
+
+is_match_var(Atom) when is_atom(Atom) ->
+    case atom_to_list(Atom) of
+        [$$ | Digits] when Digits =/= [] ->
+            lists:all(fun(C) -> C >= $0 andalso C =< $9 end, Digits);
+        _ ->
+            false
+    end;
+is_match_var(_) ->
+    false.
+
+extract_vars(Atom, Acc) when is_atom(Atom) ->
+    case is_match_var(Atom) of
+        true -> [Atom | Acc];
+        false -> Acc
+    end;
+extract_vars(Tuple, Acc) when is_tuple(Tuple) ->
+    lists:foldl(fun extract_vars/2, Acc, tuple_to_list(Tuple));
+extract_vars([H | T], Acc) ->
+    extract_vars(T, extract_vars(H, Acc));
+extract_vars(_, Acc) ->
+    Acc.
+
+match_pat('_', _Val, Bindings) ->
+    {ok, Bindings};
+match_pat(Var, Val, Bindings) when is_atom(Var) ->
+    case is_match_var(Var) of
+        true ->
+            case maps:find(Var, Bindings) of
+                {ok, Val} -> {ok, Bindings};
+                {ok, _Other} -> error;
+                error -> {ok, maps:put(Var, Val, Bindings)}
+            end;
+        false ->
+            if
+                Var =:= Val -> {ok, Bindings};
+                true -> error
+            end
+    end;
+match_pat(PatTuple, ValTuple, Bindings) when is_tuple(PatTuple), is_tuple(ValTuple), tuple_size(PatTuple) =:= tuple_size(ValTuple) ->
+    match_pat_list(tuple_to_list(PatTuple), tuple_to_list(ValTuple), Bindings);
+match_pat([PH | PT], [VH | VT], Bindings) ->
+    case match_pat(PH, VH, Bindings) of
+        {ok, Bindings1} -> match_pat(PT, VT, Bindings1);
+        error -> error
+    end;
+match_pat(Pat, Val, Bindings) when Pat =:= Val ->
+    {ok, Bindings};
+match_pat(_, _, _Bindings) ->
+    error.
+
+match_pat_list([], [], Bindings) ->
+    {ok, Bindings};
+match_pat_list([P | Ps], [V | Vs], Bindings) ->
+    case match_pat(P, V, Bindings) of
+        {ok, Bindings1} -> match_pat_list(Ps, Vs, Bindings1);
+        error -> error
+    end.
+
+eval_guards([], _Tuple, _Bindings) ->
+    true;
+eval_guards([G | Gs], Tuple, Bindings) ->
+    case eval_ms_expr(G, Tuple, Bindings) of
+        true -> eval_guards(Gs, Tuple, Bindings);
+        _ -> false
+    end.
+
+eval_body([], _Tuple, _Bindings) ->
+    ok;
+eval_body([Expr], Tuple, Bindings) ->
+    eval_ms_expr(Expr, Tuple, Bindings);
+eval_body([Expr | Rest], Tuple, Bindings) ->
+    _ = eval_ms_expr(Expr, Tuple, Bindings),
+    eval_body(Rest, Tuple, Bindings).
+
+eval_ms_expr('$_', Tuple, _Bindings) ->
+    Tuple;
+eval_ms_expr('$$', _Tuple, Bindings) ->
+    Keys = lists:usort(maps:keys(Bindings)),
+    [maps:get(K, Bindings) || K <- Keys];
+eval_ms_expr(Atom, _Tuple, Bindings) when is_atom(Atom) ->
+    case is_match_var(Atom) of
+        true -> maps:get(Atom, Bindings, undefined);
+        false -> Atom
+    end;
+eval_ms_expr({const, Val}, _Tuple, _Bindings) ->
+    Val;
+eval_ms_expr({TupleLiteral}, Tuple, Bindings) when is_tuple(TupleLiteral) ->
+    list_to_tuple([eval_ms_expr(E, Tuple, Bindings) || E <- tuple_to_list(TupleLiteral)]);
+eval_ms_expr({Op, A}, Tuple, Bindings) ->
+    VA = eval_ms_expr(A, Tuple, Bindings),
+    eval_ms_op1(Op, VA);
+eval_ms_expr({Op, A, B}, Tuple, Bindings) ->
+    case Op of
+        'andalso' ->
+            case eval_ms_expr(A, Tuple, Bindings) of
+                true -> eval_ms_expr(B, Tuple, Bindings) =:= true;
+                _ -> false
+            end;
+        'orelse' ->
+            case eval_ms_expr(A, Tuple, Bindings) of
+                true -> true;
+                _ -> eval_ms_expr(B, Tuple, Bindings) =:= true
+            end;
+        _ ->
+            VA = eval_ms_expr(A, Tuple, Bindings),
+            VB = eval_ms_expr(B, Tuple, Bindings),
+            eval_ms_op2(Op, VA, VB)
+    end;
+eval_ms_expr(List, Tuple, Bindings) when is_list(List) ->
+    [eval_ms_expr(E, Tuple, Bindings) || E <- List];
+eval_ms_expr(Other, _Tuple, _Bindings) ->
+    Other.
+
+eval_ms_op1(is_atom, V) -> is_atom(V);
+eval_ms_op1(is_integer, V) -> is_integer(V);
+eval_ms_op1(is_float, V) -> is_float(V);
+eval_ms_op1(is_number, V) -> is_number(V);
+eval_ms_op1(is_binary, V) -> is_binary(V);
+eval_ms_op1(is_list, V) -> is_list(V);
+eval_ms_op1(is_tuple, V) -> is_tuple(V);
+eval_ms_op1(is_map, V) -> is_map(V);
+eval_ms_op1(is_pid, V) -> is_pid(V);
+eval_ms_op1(is_port, V) -> is_port(V);
+eval_ms_op1(is_reference, V) -> is_reference(V);
+eval_ms_op1(is_function, V) -> is_function(V);
+eval_ms_op1('not', V) -> not V;
+eval_ms_op1(size, V) when is_tuple(V) -> tuple_size(V);
+eval_ms_op1(size, V) when is_binary(V) -> byte_size(V);
+eval_ms_op1(hd, V) -> hd(V);
+eval_ms_op1(tl, V) -> tl(V);
+eval_ms_op1(abs, V) -> abs(V);
+eval_ms_op1(node, _) -> node();
+eval_ms_op1(self, _) -> self().
+
+eval_ms_op2('=:=', A, B) -> A =:= B;
+eval_ms_op2('=/=', A, B) -> A =/= B;
+eval_ms_op2('==', A, B) -> A == B;
+eval_ms_op2('/=', A, B) -> A /= B;
+eval_ms_op2('<', A, B) -> A < B;
+eval_ms_op2('=<', A, B) -> A =< B;
+eval_ms_op2('>', A, B) -> A > B;
+eval_ms_op2('>=', A, B) -> A >= B;
+eval_ms_op2('and', A, B) -> A and B;
+eval_ms_op2('or', A, B) -> A or B;
+eval_ms_op2('xor', A, B) -> A xor B;
+eval_ms_op2('+', A, B) -> A + B;
+eval_ms_op2('-', A, B) -> A - B;
+eval_ms_op2('*', A, B) -> A * B;
+eval_ms_op2('div', A, B) -> A div B;
+eval_ms_op2('rem', A, B) -> A rem B;
+eval_ms_op2('band', A, B) -> A band B;
+eval_ms_op2('bor', A, B) -> A bor B;
+eval_ms_op2('bxor', A, B) -> A bxor B;
+eval_ms_op2('bsl', A, B) -> A bsl B;
+eval_ms_op2('bsr', A, B) -> A bsr B;
+eval_ms_op2(element, A, B) -> element(A, B);
+eval_ms_op2(is_record, V, Tag) -> is_tuple(V) andalso tuple_size(V) >= 1 andalso element(1, V) =:= Tag.

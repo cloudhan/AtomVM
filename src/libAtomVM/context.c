@@ -101,6 +101,7 @@ Context *context_new(GlobalContext *glb)
 #endif
 
     ctx->leader = 0;
+    ctx->error_handler = ERROR_HANDLER_ATOM;
 
     timer_list_item_init(&ctx->timer_list_head, 0);
 
@@ -533,6 +534,7 @@ bool context_get_process_info(Context *ctx, term *out, size_t *term_size, term a
         case MESSAGE_QUEUE_LEN_ATOM:
         case REGISTERED_NAME_ATOM:
         case MEMORY_ATOM:
+        case ERROR_HANDLER_ATOM:
             ret_size = TUPLE_SIZE(2);
             break;
         case LINKS_ATOM: {
@@ -688,6 +690,12 @@ bool context_get_process_info(Context *ctx, term *out, size_t *term_size, term a
             // FIXME: since it's not possible how to build stacktrace here with the current API,
             // this mock implementation returns an empty list
             term_put_tuple_element(ret, 1, term_nil());
+            break;
+        }
+
+        case ERROR_HANDLER_ATOM: {
+            term_put_tuple_element(ret, 0, ERROR_HANDLER_ATOM);
+            term_put_tuple_element(ret, 1, ctx->error_handler);
             break;
         }
 
