@@ -121,7 +121,9 @@
     garbage_collect/0,
     garbage_collect/1,
     binary_to_term/1,
+    binary_to_term/2,
     term_to_binary/1,
+    term_to_iovec/1,
     split_binary/2,
     crc32/1,
     crc32/2,
@@ -1527,6 +1529,17 @@ binary_to_term(_Binary) ->
     erlang:nif_error(undefined).
 
 %%-----------------------------------------------------------------------------
+%% @returns A term decoded from passed binary, or `{Term, Used}' with `used'
+%% @param   Binary  binary to decode
+%% @param   Opts    decode options (`safe', `used')
+%% @doc Decode a term encoded with `term_to_binary/1' using the given options.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec binary_to_term(Binary :: binary(), Opts :: [safe | used]) -> any().
+binary_to_term(_Binary, _Opts) ->
+    erlang:nif_error(undefined).
+
+%%-----------------------------------------------------------------------------
 %% @returns A binary encoding passed term.
 %% @param   Term    term to encode
 %% @doc Encode a term to a binary that can later be decoded with `binary_to_term/1'.
@@ -1538,6 +1551,16 @@ binary_to_term(_Binary) ->
 -spec term_to_binary(Term :: any()) -> binary().
 term_to_binary(_Term) ->
     erlang:nif_error(undefined).
+
+%%-----------------------------------------------------------------------------
+%% @returns An iovec encoding passed term.
+%% @param   Term    term to encode
+%% @doc Encode a term to an iovec (list of binaries).
+%% @end
+%%-----------------------------------------------------------------------------
+-spec term_to_iovec(Term :: any()) -> [binary()].
+term_to_iovec(Term) ->
+    [erlang:term_to_binary(Term)].
 
 %%-----------------------------------------------------------------------------
 %% @returns A tuple with two subbinaries

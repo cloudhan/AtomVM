@@ -41,7 +41,8 @@
 %%-----------------------------------------------------------------------------
 -spec boot([binary() | atom() | string()]) -> any().
 boot([<<"-s">>, escript, <<"--">>, _Filename | Args]) ->
-    % Escript mode: check for start beam and main/1 function before starting kernel
+    store_plain_arguments(Args),
+    % Embedded/escript mode: prefer main/1, fall back to start/0 for standard AtomVM apps
     case atomvm:get_start_beam(escript) of
         {ok, ModuleNameBinary} ->
             % Remove .beam suffix if present (check last 5 bytes)
@@ -62,8 +63,17 @@ boot([<<"-s">>, escript, <<"--">>, _Filename | Args]) ->
                     {ok, _KernelPid} = kernel:start(boot, []),
                     Module:main(Args);
                 false ->
-                    io:format("Function ~s:main/1 is not exported~n", [Module]),
-                    error
+                    case erlang:function_exported(Module, start, 0) of
+                        true ->
+                            {ok, _KernelPid} = kernel:start(boot, []),
+                            Module:start();
+                        false ->
+                            io:format(
+                                "Function ~s:main/1 or ~s:start/0 is not exported~n",
+                                [Module, Module]
+                            ),
+                            error
+                    end
             end;
         _ ->
             io:format("start_beam not found~n"),
@@ -89,12 +99,23 @@ get_argument(_Flag) ->
 %%-----------------------------------------------------------------------------
 %% @return plain command-line arguments as a list of strings.
 %% @doc Gets plain command-line arguments.
-%% Currently always returns `[]' on AtomVM.
 %% @end
 %%-----------------------------------------------------------------------------
 -spec get_plain_arguments() -> [string()].
 get_plain_arguments() ->
-    [].
+    try
+        persistent_term:get({init, plain_arguments}, [])
+    catch
+        _:_ -> []
+    end.
+
+%% @private
+store_plain_arguments(Args) ->
+    try
+        persistent_term:put({init, plain_arguments}, Args)
+    catch
+        _:_ -> ok
+    end.
 
 %% @private
 -spec notify_when_started(Pid :: pid()) -> ok | started.

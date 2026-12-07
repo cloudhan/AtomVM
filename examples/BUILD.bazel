@@ -24,6 +24,12 @@ atomvm_binary(
     bundle = ":hello_world_avm",
 )
 
+atomvm_binary(
+    name = "hello_world_standalone",
+    bundle = ":hello_world_avm",
+    mode = "embedded",
+)
+
 # Elixir Hello World example (using external system Elixir beam deps)
 elixir_library(
     name = "elixir_hello_world_lib",
@@ -44,4 +50,10 @@ avm_bundle(
 atomvm_binary(
     name = "elixir_hello_world",
     bundle = ":elixir_hello_world_avm",
+)
+
+atomvm_binary(
+    name = "elixir_hello_world_standalone",
+    bundle = ":elixir_hello_world_avm",
+    mode = "embedded",
 )

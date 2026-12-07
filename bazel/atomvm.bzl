@@ -86,6 +86,33 @@ def _atomvm_binary_impl(ctx):
     atomvm_exe = ctx.executable.atomvm
     is_windows = ctx.target_platform_has_constraint(ctx.attr._windows_constraint[platform_common.ConstraintValueInfo])
 
+    if ctx.attr.mode == "embedded":
+        out_name = ctx.label.name + (".exe" if is_windows else "")
+        out_bin = ctx.actions.declare_file(out_name)
+
+        args = ctx.actions.args()
+        args.add(ctx.file._embed_script)
+        args.add(atomvm_exe)
+        args.add(bundle_avm)
+        args.add(out_bin)
+
+        ctx.actions.run(
+            inputs = [ctx.file._embed_script, atomvm_exe, bundle_avm],
+            outputs = [out_bin],
+            executable = ctx.executable._escript,
+            arguments = [args],
+            use_default_shell_env = True,
+            mnemonic = "AtomVMEmbed",
+            progress_message = "Embedding AVM bundle into standalone %{output}",
+        )
+
+        return [
+            DefaultInfo(
+                executable = out_bin,
+                files = depset([out_bin]),
+            ),
+        ]
+
     atomvm_rel = atomvm_exe.short_path
     bundle_rel = bundle_avm.short_path
 
@@ -187,15 +214,30 @@ atomvm_binary = rule(
     executable = True,
     attrs = {
         "bundle": attr.label(mandatory = True, providers = [AvmBundleInfo], doc = "avm_bundle target to run"),
+        "mode": attr.string(
+            default = "wrapper",
+            values = ["wrapper", "embedded"],
+            doc = "Execution mode: 'wrapper' emits a runfiles launcher, 'embedded' produces a single portable executable with an AVMPACK! trailer.",
+        ),
         "atomvm": attr.label(
             default = Label("//src:AtomVM"),
             executable = True,
             cfg = "target",
             doc = "AtomVM executable",
         ),
+        "_embed_script": attr.label(
+            default = Label("//bazel:embed_avm.escript"),
+            allow_single_file = True,
+        ),
+        "_escript": attr.label(
+            default = Label("@system_erlang//:escript"),
+            executable = True,
+            allow_single_file = True,
+            cfg = "exec",
+        ),
         "_windows_constraint": attr.label(
             default = "@platforms//os:windows",
         ),
     },
-    doc = "Generates a self-contained executable wrapper combining AtomVM and the packed .avm.",
+    doc = "Generates either a runfiles wrapper or a portable single-file standalone executable combining AtomVM and the packed .avm.",
 )

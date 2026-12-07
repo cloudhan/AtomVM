@@ -19,7 +19,7 @@
 %
 -module(os).
 
--export([getenv/1, system_time/0, system_time/1]).
+-export([getenv/1, getenv/2, system_time/0, system_time/1, type/0]).
 
 %%-----------------------------------------------------------------------------
 %% @param   Name name of the environment variable
@@ -30,6 +30,33 @@
 -spec getenv(Name :: nonempty_string()) -> nonempty_string() | false.
 getenv(_VarName) ->
     erlang:nif_error(undefined).
+
+%%-----------------------------------------------------------------------------
+%% @param   Name name of the environment variable
+%% @param   Default value to return when unset
+%% @returns the value of environment variable or Default if unset
+%% @doc     Get an environment variable value with a default fallback.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec getenv(Name :: nonempty_string(), Default :: term()) -> string() | term().
+getenv(VarName, Default) ->
+    case getenv(VarName) of
+        false -> Default;
+        Value -> Value
+    end.
+
+%%-----------------------------------------------------------------------------
+%% @returns `{Osfamily, Osname}' tuple identifying the host OS.
+%% @doc     Return the operating system family and name.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec type() -> {win32, nt} | {unix, atom()} | {atom(), atom()}.
+type() ->
+    case atomvm:platform() of
+        generic_win32 -> {win32, nt};
+        generic_unix -> {unix, generic_unix};
+        Other -> {Other, atomvm}
+    end.
 
 %%-----------------------------------------------------------------------------
 %% @returns An integer representing system time.

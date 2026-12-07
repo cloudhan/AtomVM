@@ -28,6 +28,10 @@
 
 #ifdef __APPLE__
 #include <Availability.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 // getsectiondata() was introduced in the macOS 10.7 SDK; on older deployment
 // targets (e.g. PowerPC builds targeting 10.6) embedded AVM is unsupported.
 #if defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 1070
@@ -101,6 +105,75 @@ void print_help(const char *program_name)
         program_name, program_name);
 }
 
+#define AVMPACK_TRAILER_MAGIC "AVMPACK!"
+#define AVMPACK_TRAILER_MAGIC_LEN 8
+#define AVMPACK_TRAILER_SIZE 16
+
+static uint64_t read_u64_le(const uint8_t *p)
+{
+    uint64_t val = 0;
+    for (int i = 0; i < 8; ++i) {
+        val |= ((uint64_t) p[i]) << (i * 8);
+    }
+    return val;
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+static bool get_embedded_avm_trailer(const void **data, size_t *size)
+{
+    int fd = -1;
+#if defined(__linux__)
+    fd = open("/proc/self/exe", O_RDONLY);
+#elif defined(__APPLE__)
+    char exe_path[4096];
+    uint32_t path_size = sizeof(exe_path);
+    if (_NSGetExecutablePath(exe_path, &path_size) == 0) {
+        fd = open(exe_path, O_RDONLY);
+    }
+#endif
+    if (fd == -1) {
+        return false;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= AVMPACK_TRAILER_SIZE) {
+        close(fd);
+        return false;
+    }
+    uint64_t file_size = (uint64_t) st.st_size;
+
+    void *map = mmap(NULL, (size_t) file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) {
+        return false;
+    }
+
+    const uint8_t *base = (const uint8_t *) map;
+    const uint8_t *trailer = base + (file_size - AVMPACK_TRAILER_SIZE);
+    if (memcmp(trailer + 8, AVMPACK_TRAILER_MAGIC, AVMPACK_TRAILER_MAGIC_LEN) != 0) {
+        munmap(map, (size_t) file_size);
+        return false;
+    }
+
+    uint64_t payload_size = read_u64_le(trailer);
+    if (payload_size == 0 || payload_size > UINT32_MAX || payload_size > file_size - AVMPACK_TRAILER_SIZE) {
+        munmap(map, (size_t) file_size);
+        return false;
+    }
+
+    uint64_t payload_offset = file_size - AVMPACK_TRAILER_SIZE - payload_size;
+    const void *payload_ptr = base + payload_offset;
+    if (!avmpack_is_valid(payload_ptr, (uint32_t) payload_size)) {
+        munmap(map, (size_t) file_size);
+        return false;
+    }
+
+    *data = payload_ptr;
+    *size = (size_t) payload_size;
+    return true;
+}
+#endif
+
 /**
  * @brief Try to extract embedded AVM data from the executable itself
  * @param data pointer to store the embedded AVM data (if found)
@@ -119,6 +192,7 @@ bool get_embedded_avm(const void **data, size_t *size)
         *size = (size_t) section_size;
         return true;
     }
+    return get_embedded_avm_trailer(data, size);
 #elif defined(ATOMVM_HAS_EMBEDDED_AVM) && defined(__linux__)
     // On Linux, check if symbols were added by objcopy during escriptize
     if (__atomvm_avm_offset != 0 && __atomvm_avm_length != 0) {
@@ -146,14 +220,15 @@ bool get_embedded_avm(const void **data, size_t *size)
         *size = __atomvm_avm_length;
         return true;
     }
+    return get_embedded_avm_trailer(data, size);
+#elif defined(__APPLE__)
+    return get_embedded_avm_trailer(data, size);
 #else
-    // embedded avm not supported yet on this target (e.g. FreeBSD,
-    // pre-10.7 macOS deployment targets such as PowerPC)
+    // embedded avm not supported yet on this target (e.g. FreeBSD)
     UNUSED(data);
     UNUSED(size);
-#endif
-
     return false;
+#endif
 }
 
 int main(int argc, char **argv)
@@ -208,6 +283,24 @@ int main(int argc, char **argv)
         avmpack_data->name_atom_id = term_to_atom_index(escript_atom);
 
         synclist_append(&glb->avmpack_data, &avmpack_data->avmpack_head);
+
+        const void *startup_beam = NULL;
+        const char *startup_module_name = NULL;
+        uint32_t startup_beam_size = 0;
+        avmpack_find_section_by_flag(avmpack_data->data, BEAM_START_FLAG, BEAM_START_FLAG,
+            &startup_beam, &startup_beam_size, &startup_module_name);
+        if (startup_beam) {
+            avmpack_data->in_use = true;
+            startup_module = module_new_from_iff_binary(glb, startup_beam, startup_beam_size);
+            if (IS_NULL_PTR(startup_module)) {
+                fprintf(stderr, "Cannot load startup module: %s\n",
+                    startup_module_name ? startup_module_name : "(unknown)");
+                globalcontext_destroy(glb);
+                return EXIT_FAILURE;
+            }
+            globalcontext_insert_module(glb, startup_module);
+            startup_module->module_platform_data = NULL;
+        }
     }
 
     // Process command-line AVM/BEAM files only if not in embedded mode
