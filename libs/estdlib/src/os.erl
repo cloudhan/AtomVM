@@ -40,7 +40,7 @@ getenv(_VarName) ->
 %%-----------------------------------------------------------------------------
 -spec getenv(Name :: nonempty_string(), Default :: term()) -> string() | term().
 getenv(VarName, Default) ->
-    case getenv(VarName) of
+    case os:getenv(VarName) of
         false -> Default;
         Value -> Value
     end.
