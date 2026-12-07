@@ -89,9 +89,33 @@ connect(_Address, _Port, _Params) ->
 %% @hidden
 -spec send(Socket :: inet:socket(), Packet :: packet()) -> ok | {error, Reason :: reason()}.
 send(Socket, Packet) ->
-    case call(Socket, {send, Packet}) of
-        {ok, _Len} ->
+    Bin =
+        case is_binary(Packet) of
+            true -> Packet;
+            false -> iolist_to_binary(Packet)
+        end,
+    send_all(Socket, Bin).
+
+send_all(_Socket, <<>>) ->
+    ok;
+send_all(Socket, Bin) ->
+    case call(Socket, {send, Bin}) of
+        {ok, Len} when Len >= byte_size(Bin) ->
             ok;
+        {ok, Len} when Len > 0 ->
+            <<_:Len/binary, Rest/binary>> = Bin,
+            send_all(Socket, Rest);
+        {ok, 0} ->
+            timer:sleep(1),
+            send_all(Socket, Bin);
+        {error, eagain} ->
+            timer:sleep(1),
+            send_all(Socket, Bin);
+        {error, {send, Err}} when
+            Err =:= 11; Err =:= 35; Err =:= 140; Err =:= 10035
+        ->
+            timer:sleep(1),
+            send_all(Socket, Bin);
         Error ->
             Error
     end.
