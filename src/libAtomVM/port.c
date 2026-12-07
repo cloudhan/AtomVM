@@ -97,9 +97,9 @@ term port_heap_create_error_tuple(Heap *heap, term reason)
     return port_heap_create_tuple2(heap, ERROR_ATOM, reason);
 }
 
-term port_heap_create_sys_error_tuple(Heap *heap, term syscall, int errno)
+term port_heap_create_sys_error_tuple(Heap *heap, term syscall, int err)
 {
-    term reason = port_heap_create_tuple2(heap, syscall, term_from_int(errno));
+    term reason = port_heap_create_tuple2(heap, syscall, term_from_int(err));
     return port_heap_create_error_tuple(heap, reason);
 }
 

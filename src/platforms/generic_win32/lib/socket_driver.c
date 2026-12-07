@@ -809,6 +809,11 @@ term socket_driver_do_send(Context *ctx, term data)
     }
 
     if (sent_data == SOCKET_ERROR) {
+        int wsa = WSAGetLastError();
+        if (wsa == WSAEWOULDBLOCK) {
+            return port_create_error_tuple(
+                ctx, globalcontext_make_atom(ctx->global, ATOM_STR("\x6", "eagain")));
+        }
         win32_sock_error();
         return port_create_sys_error_tuple(ctx, SEND_ATOM, errno);
     } else {
