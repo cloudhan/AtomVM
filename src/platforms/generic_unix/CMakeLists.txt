@@ -59,6 +59,8 @@ if (NOT DEFINED AVM_SYSTEM_ARCHITECTURE_STRING OR "${AVM_SYSTEM_ARCHITECTURE_STR
 endif()
 
 add_subdirectory(../../libAtomVM libAtomVM)
+# atomvm:subprocess/4 uses platform_process_spawn (posix_spawn/fork+execve).
+target_compile_definitions(libAtomVM PUBLIC HAVE_PLATFORM_PROCESS)
 target_link_libraries(AtomVM PRIVATE libAtomVM)
 
 set(

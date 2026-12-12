@@ -76,38 +76,40 @@ else()
         endif()
     else()
         if (AVM_STATIC_MBEDTLS)
-            set(MBEDCRYPTO_LIB_NAME "libmbedcrypto.a")
-            set(MBEDX509_LIB "libmbedx509.a")
-            set(MBEDTLS_LIB "libmbedtls.a")
+            set(MBEDCRYPTO_LIB_NAMES "mbedcrypto" "libmbedcrypto" "libmbedcrypto.a")
+            set(MBEDX509_LIB_NAMES "mbedx509" "libmbedx509" "libmbedx509.a")
+            set(MBEDTLS_LIB_NAMES "mbedtls" "libmbedtls" "libmbedtls.a")
         else()
-            set(MBEDCRYPTO_LIB_NAME "mbedcrypto")
-            set(MBEDX509_LIB "mbedx509")
-            set(MBEDTLS_LIB "mbedtls")
+            # Include MSVC import lib names (mbedcrypto.lib) used by vcpkg/Windows.
+            set(MBEDCRYPTO_LIB_NAMES "mbedcrypto" "libmbedcrypto")
+            set(MBEDX509_LIB_NAMES "mbedx509" "libmbedx509")
+            set(MBEDTLS_LIB_NAMES "mbedtls" "libmbedtls")
         endif()
 
         include(CheckSymbolExists)
         check_symbol_exists(MBEDTLS_VERSION_NUMBER "mbedtls/version.h" HAVE_MBEDTLS_VERSION_NUMBER)
-        find_library(MBEDCRYPTO NAMES ${MBEDCRYPTO_LIB_NAME})
-        find_library(MBEDX509 NAMES ${MBEDX509_LIB})
-        find_library(MBEDTLS NAMES ${MBEDTLS_LIB})
+        find_library(MBEDCRYPTO NAMES ${MBEDCRYPTO_LIB_NAMES})
+        find_library(MBEDX509 NAMES ${MBEDX509_LIB_NAMES})
+        find_library(MBEDTLS NAMES ${MBEDTLS_LIB_NAMES})
         if (HAVE_MBEDTLS_VERSION_NUMBER
             AND NOT ${MBEDCRYPTO} STREQUAL "MBEDCRYPTO-NOTFOUND"
             AND NOT ${MBEDX509} STREQUAL "MBEDX509-NOTFOUND"
             AND NOT ${MBEDTLS} STREQUAL "MBEDTLS-NOTFOUND")
             message(STATUS "Found MbedTLS with mbedcrypto ${MBEDCRYPTO}, mbedx509 ${MBEDX509} and mbedtls ${MBEDTLS}")
             set(MbedTLS_FOUND TRUE)
-            add_library(MbedTLS::mbedcrypto SHARED IMPORTED)
+            # UNKNOWN works for both shared and static .lib paths (incl. MSVC).
+            add_library(MbedTLS::mbedcrypto UNKNOWN IMPORTED)
             set_target_properties(MbedTLS::mbedcrypto PROPERTIES
               IMPORTED_LOCATION "${MBEDCRYPTO}"
             )
 
-            add_library(MbedTLS::mbedx509 SHARED IMPORTED)
+            add_library(MbedTLS::mbedx509 UNKNOWN IMPORTED)
             set_target_properties(MbedTLS::mbedx509 PROPERTIES
               IMPORTED_LOCATION "${MBEDX509}"
               INTERFACE_LINK_LIBRARIES "MbedTLS::mbedcrypto"
             )
 
-            add_library(MbedTLS::mbedtls SHARED IMPORTED)
+            add_library(MbedTLS::mbedtls UNKNOWN IMPORTED)
             set_target_properties(MbedTLS::mbedtls PROPERTIES
               IMPORTED_LOCATION "${MBEDTLS}"
               INTERFACE_LINK_LIBRARIES "MbedTLS::mbedx509"

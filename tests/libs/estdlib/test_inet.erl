@@ -24,10 +24,13 @@
 
 test() ->
     ok = test_getaddr(),
+    ok = test_getaddr_inet6(),
     ok = test_ntoa(),
+    ok = test_ntoa_ipv6(),
     ok = test_parse_address(),
     ok = test_parse_ipv4_address(),
     ok = test_parse_ipv4strict_address(),
+    ok = test_parse_ipv6(),
     ok.
 
 test_getaddr() ->
@@ -54,6 +57,35 @@ test_ntoa() ->
     {error, einval} = inet:ntoa({0, 0, 0, -1}),
     {error, einval} = inet:ntoa({1, 2, 3}),
     {error, einval} = inet:ntoa(not_an_address),
+    ok.
+
+test_ntoa_ipv6() ->
+    "::1" = inet:ntoa({0, 0, 0, 0, 0, 0, 0, 1}),
+    "::" = inet:ntoa({0, 0, 0, 0, 0, 0, 0, 0}),
+    "2001:db8::1" = inet:ntoa({16#2001, 16#db8, 0, 0, 0, 0, 0, 1}),
+    {error, einval} = inet:ntoa({0, 0, 0, 0, 0, 0, 0, 16#10000}),
+    ok.
+
+test_getaddr_inet6() ->
+    {ok, {0, 0, 0, 0, 0, 0, 0, 1}} = inet:getaddr({0, 0, 0, 0, 0, 0, 0, 1}, inet6),
+    {error, einval} = inet:getaddr({127, 0, 0, 1}, inet6),
+    {error, einval} = inet:getaddr({0, 0, 0, 0, 0, 0, 0, 1}, inet),
+    case inet:getaddr(localhost, inet6) of
+        {ok, {_, _, _, _, _, _, _, _}} ->
+            ok;
+        {error, _} ->
+            %% Some hosts have no AAAA for localhost
+            ok
+    end,
+    ok.
+
+test_parse_ipv6() ->
+    {ok, {0, 0, 0, 0, 0, 0, 0, 1}} = inet:parse_address("::1"),
+    {ok, {0, 0, 0, 0, 0, 0, 0, 0}} = inet:parse_ipv6_address("::"),
+    {ok, {16#2001, 16#db8, 0, 0, 0, 0, 0, 1}} = inet:parse_ipv6strict_address("2001:db8::1"),
+    {ok, {16#fe80, 0, 0, 0, 0, 0, 0, 1}} = inet:parse_address("fe80::1"),
+    {error, einval} = inet:parse_ipv6_address("not_an_address"),
+    {error, einval} = inet:parse_ipv6_address("2001:db8:::1"),
     ok.
 
 test_parse_address() ->

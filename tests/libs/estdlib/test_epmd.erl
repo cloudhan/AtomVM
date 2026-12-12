@@ -58,9 +58,12 @@ has_command("BEAM", Command) ->
     R = os:cmd("command -v " ++ Command),
     R =/= [];
 has_command("ATOM", Command) ->
-    {ok, _, Fd} = atomvm:subprocess("/bin/sh", ["sh", "-c", "command -v " ++ Command], undefined, [
-        stdout
-    ]),
+    ShellCmd =
+        case atomvm:platform() of
+            generic_win32 -> "where " ++ Command ++ " 2>nul";
+            _ -> "command -v " ++ Command
+        end,
+    {ok, _, Fd} = atom_shell(ShellCmd),
     Result =
         case atomvm:posix_read(Fd, 200) of
             eof -> false;
@@ -69,14 +72,26 @@ has_command("ATOM", Command) ->
     ok = atomvm:posix_close(Fd),
     Result.
 
+%% Platform shell for atomvm:subprocess (not a POSIX /bin/sh on Windows).
+atom_shell(Command) ->
+    case atomvm:platform() of
+        generic_win32 ->
+            atomvm:subprocess(
+                "C:\\Windows\\System32\\cmd.exe",
+                ["cmd.exe", "/c", Command],
+                undefined,
+                [stdout]
+            );
+        _ ->
+            atomvm:subprocess("/bin/sh", ["sh", "-c", Command], undefined, [stdout])
+    end.
+
 ensure_epmd("BEAM") ->
     Result = os:cmd("epmd -daemon"),
     io:format("~s\n", [Result]),
     ok;
 ensure_epmd("ATOM") ->
-    {ok, _, Fd} = atomvm:subprocess("/bin/sh", ["sh", "-c", "epmd -daemon 2>&1"], undefined, [
-        stdout
-    ]),
+    {ok, _, Fd} = atom_shell("epmd -daemon 2>&1"),
     print_loop(Fd),
     ok = atomvm:posix_close(Fd),
     ok.
@@ -114,18 +129,25 @@ stop_epmd("BEAM") ->
             {error, not_allowed}
     end;
 stop_epmd("ATOM") ->
-    {ok, _, Fd} = atomvm:subprocess("/bin/sh", ["sh", "-c", "epmd -kill 2>&1"], undefined, [stdout]),
+    {ok, _, Fd} = atom_shell("epmd -kill 2>&1"),
     Result =
         case atomvm:posix_read(Fd, 200) of
             eof ->
                 {error, eof};
-            {ok, <<"Killed\n">>} ->
-                timer:sleep(500),
-                ok;
-            {ok, <<"epmd: Cannot connect to local epmd\n">>} ->
-                ok;
-            {ok, <<"Killing not allowed - ", _/binary>>} ->
-                {error, not_allowed}
+            {ok, Bin} ->
+                %% Windows may use CRLF; normalize for match.
+                Line = binary:replace(Bin, <<"\r">>, <<>>, [global]),
+                case Line of
+                    <<"Killed\n">> ->
+                        timer:sleep(500),
+                        ok;
+                    <<"epmd: Cannot connect to local epmd\n">> ->
+                        ok;
+                    <<"Killing not allowed - ", _/binary>> ->
+                        {error, not_allowed};
+                    _ ->
+                        {error, {unexpected, Line}}
+                end
         end,
     ok = atomvm:posix_close(Fd),
     Result.

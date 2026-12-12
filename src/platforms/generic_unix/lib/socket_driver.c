@@ -22,8 +22,10 @@
 #include "socket_driver.h"
 #include "atom.h"
 #include "context.h"
+#include "defaultatoms.h"
 #include "generic_unix_sys.h"
 #include "globalcontext.h"
+#include "inet.h"
 #include "interop.h"
 #include "mailbox.h"
 #include "port.h"
@@ -73,6 +75,8 @@ typedef struct PassiveRecvListener
 typedef struct SocketDriverData
 {
     int sockfd;
+    /** AF_INET or AF_INET6 */
+    int domain;
     term proto;
     uint16_t port;
     term controlling_process;
@@ -164,6 +168,69 @@ term socket_heap_tuple_from_addr(Heap *heap, uint32_t addr)
     return port_heap_create_tuple_n(heap, 4, terms);
 }
 
+/**
+ * @brief Decode peer sockaddr into gen_udp address terms (IPv4 4-tuple or IPv6 8-tuple).
+ * Requires free heap for INET_ADDR6_TUPLE_SIZE.
+ */
+static void socket_peer_from_sockaddr(
+    const struct sockaddr_storage *ss, socklen_t addr_len, Heap *heap, term *out_addr, term *out_port)
+{
+    uint16_t port = 0;
+    term addr = term_invalid_term();
+    if (ss != NULL && addr_len >= (socklen_t) sizeof(ss->ss_family)) {
+        if (ss->ss_family == AF_INET && addr_len >= (socklen_t) sizeof(struct sockaddr_in)) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *) ss;
+            addr = inet_make_addr4(ntohl(sin->sin_addr.s_addr), heap);
+            port = ntohs(sin->sin_port);
+        } else if (ss->ss_family == AF_INET6 && addr_len >= (socklen_t) sizeof(struct sockaddr_in6)) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *) ss;
+            port = ntohs(sin6->sin6_port);
+            addr = inet_make_addr6(sin6->sin6_addr.s6_addr, heap);
+        }
+    }
+    if (term_is_invalid_term(addr)) {
+        addr = inet_make_addr4(0, heap);
+    }
+    *out_addr = addr;
+    *out_port = term_from_int(port);
+}
+
+static bool socket_term_to_sockaddr(
+    term address, uint16_t port, int domain, struct sockaddr_storage *ss, socklen_t *addr_len)
+{
+    memset(ss, 0, sizeof(*ss));
+    if (domain == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) ss;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        if (address == UNDEFINED_ATOM) {
+            sin6->sin6_addr = in6addr_any;
+        } else if (term_is_tuple(address) && term_get_tuple_arity(address) == 8) {
+            uint8_t bytes[16];
+            if (!inet_addr6_to_bytes(address, bytes)) {
+                return false;
+            }
+            memcpy(&sin6->sin6_addr, bytes, 16);
+        } else {
+            return false;
+        }
+        *addr_len = sizeof(struct sockaddr_in6);
+        return true;
+    }
+    struct sockaddr_in *sin = (struct sockaddr_in *) ss;
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons(port);
+    if (address == UNDEFINED_ATOM) {
+        sin->sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (term_is_tuple(address) && term_get_tuple_arity(address) == 4) {
+        sin->sin_addr.s_addr = htonl(socket_tuple_to_addr(address));
+    } else {
+        return false;
+    }
+    *addr_len = sizeof(struct sockaddr_in);
+    return true;
+}
+
 term socket_create_packet_term(const char *buf, ssize_t len, int is_binary, Heap *heap, GlobalContext *glb)
 {
     if (is_binary) {
@@ -177,6 +244,7 @@ void *socket_driver_create_data(void)
 {
     struct SocketDriverData *data = calloc(1, sizeof(struct SocketDriverData));
     data->sockfd = -1;
+    data->domain = AF_INET;
     data->proto = term_invalid_term();
     data->port = 0;
     data->controlling_process = term_invalid_term();
@@ -196,29 +264,25 @@ void socket_driver_delete_data(void *data)
 static term do_bind(Context *ctx, term address, term port)
 {
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
-    struct sockaddr_in serveraddr;
-    UNUSED(address);
-    memset(&serveraddr, 0, sizeof(serveraddr));
-    serveraddr.sin_family = AF_INET;
-    if (address == UNDEFINED_ATOM) {
-        serveraddr.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else if (term_is_tuple(address)) {
-        term_display(stderr, address, ctx);
-        serveraddr.sin_addr.s_addr = htonl(socket_tuple_to_addr(address));
-    } else {
+    struct sockaddr_storage serveraddr;
+    socklen_t address_len = 0;
+    avm_int_t p = term_to_int(port);
+    if (!socket_term_to_sockaddr(address, (uint16_t) p, socket_data->domain, &serveraddr, &address_len)) {
         return port_create_error_tuple(ctx, BADARG_ATOM);
     }
-    avm_int_t p = term_to_int(port);
-    serveraddr.sin_port = htons(p);
-    socklen_t address_len = sizeof(serveraddr);
     if (bind(socket_data->sockfd, (struct sockaddr *) &serveraddr, address_len) == -1) {
         return port_create_sys_error_tuple(ctx, BIND_ATOM, errno);
     } else {
         TRACE("socket_driver|do_bind: bound to %ld\n", p);
-        if (getsockname(socket_data->sockfd, (struct sockaddr *) &serveraddr, &address_len) == -1) {
+        socklen_t gsn_len = sizeof(serveraddr);
+        if (getsockname(socket_data->sockfd, (struct sockaddr *) &serveraddr, &gsn_len) == -1) {
             return port_create_sys_error_tuple(ctx, GETSOCKNAME_ATOM, errno);
         } else {
-            socket_data->port = ntohs(serveraddr.sin_port);
+            if (serveraddr.ss_family == AF_INET6) {
+                socket_data->port = ntohs(((struct sockaddr_in6 *) &serveraddr)->sin6_port);
+            } else {
+                socket_data->port = ntohs(((struct sockaddr_in *) &serveraddr)->sin_port);
+            }
             return OK_ATOM;
         }
     }
@@ -228,7 +292,7 @@ static term init_udp_socket(Context *ctx, SocketDriverData *socket_data, term pa
 {
     GlobalContext *glb = ctx->global;
 
-    int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+    int sockfd = socket(socket_data->domain, SOCK_DGRAM, 0);
     if (sockfd == -1) {
         return port_create_sys_error_tuple(ctx, SOCKET_ATOM, errno);
     }
@@ -268,7 +332,7 @@ static term do_connect(SocketDriverData *socket_data, Context *ctx, term address
     }
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
+    hints.ai_family = socket_data->domain;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
 
@@ -317,7 +381,7 @@ static term init_client_tcp_socket(Context *ctx, SocketDriverData *socket_data, 
 {
     GlobalContext *glb = ctx->global;
 
-    int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    int sockfd = socket(socket_data->domain, SOCK_STREAM, 0);
     if (sockfd == -1) {
         return port_create_sys_error_tuple(ctx, SOCKET_ATOM, errno);
     }
@@ -361,7 +425,7 @@ static term do_listen(SocketDriverData *socket_data, Context *ctx, term params)
 
 static term init_server_tcp_socket(Context *ctx, SocketDriverData *socket_data, term params)
 {
-    int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    int sockfd = socket(socket_data->domain, SOCK_STREAM, 0);
     if (sockfd == -1) {
         return port_create_sys_error_tuple(ctx, SOCKET_ATOM, errno);
     }
@@ -433,6 +497,18 @@ term socket_driver_do_init(Context *ctx, term params)
         return port_create_error_tuple(ctx, BADARG_ATOM);
     }
     socket_data->proto = proto;
+    //
+    // get address family (inet | inet6)
+    //
+    term domain_term = interop_proplist_get_value_default(params, DOMAIN_ATOM, INET_ATOM);
+    enum inet_domain domain = inet_atom_to_domain(domain_term, ctx->global);
+    if (domain == Inet6Domain) {
+        socket_data->domain = AF_INET6;
+    } else if (domain == InetDomain) {
+        socket_data->domain = AF_INET;
+    } else {
+        return port_create_error_tuple(ctx, BADARG_ATOM);
+    }
     //
     // get the controlling process
     //
@@ -545,25 +621,19 @@ term socket_driver_sockname(Context *ctx)
 {
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
 
-    struct sockaddr_in addr;
+    struct sockaddr_storage addr;
     socklen_t addrlen = sizeof(addr);
     int result = getsockname(socket_data->sockfd, (struct sockaddr *) &addr, &addrlen);
     if (result != 0) {
         port_ensure_available(ctx, 3);
         return port_create_error_tuple(ctx, term_from_int(errno));
     } else {
-        port_ensure_available(ctx, 11);
-        term addr_term = socket_ctx_tuple_from_addr(
-            ctx, ntohl(addr.sin_addr.s_addr));
-        term port_term = term_from_int(ntohs(addr.sin_port));
-        term addr_port = port_create_tuple2(
-            ctx,
-            addr_term,
-            port_term);
-        return port_create_tuple2(
-            ctx,
-            OK_ATOM,
-            addr_port);
+        port_ensure_available(ctx, 3 + INET_ADDR6_TUPLE_SIZE + TUPLE_SIZE(2));
+        term peer_addr;
+        term peer_port;
+        socket_peer_from_sockaddr(&addr, addrlen, &ctx->heap, &peer_addr, &peer_port);
+        term addr_port = port_create_tuple2(ctx, peer_addr, peer_port);
+        return port_create_tuple2(ctx, OK_ATOM, addr_port);
     }
 }
 
@@ -571,25 +641,19 @@ term socket_driver_peername(Context *ctx)
 {
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
 
-    struct sockaddr_in addr;
+    struct sockaddr_storage addr;
     socklen_t addrlen = sizeof(addr);
     int result = getpeername(socket_data->sockfd, (struct sockaddr *) &addr, &addrlen);
     if (result != 0) {
         port_ensure_available(ctx, 3);
         return port_create_error_tuple(ctx, term_from_int(errno));
     } else {
-        port_ensure_available(ctx, 11);
-        term addr_term = socket_ctx_tuple_from_addr(
-            ctx, ntohl(addr.sin_addr.s_addr));
-        term port_term = term_from_int(ntohs(addr.sin_port));
-        term addr_port = port_create_tuple2(
-            ctx,
-            addr_term,
-            port_term);
-        return port_create_tuple2(
-            ctx,
-            OK_ATOM,
-            addr_port);
+        port_ensure_available(ctx, 3 + INET_ADDR6_TUPLE_SIZE + TUPLE_SIZE(2));
+        term peer_addr;
+        term peer_port;
+        socket_peer_from_sockaddr(&addr, addrlen, &ctx->heap, &peer_addr, &peer_port);
+        term addr_port = port_create_tuple2(ctx, peer_addr, peer_port);
+        return port_create_tuple2(ctx, OK_ATOM, addr_port);
     }
 }
 
@@ -647,11 +711,12 @@ term socket_driver_do_send(Context *ctx, term data)
 term socket_driver_do_sendto(Context *ctx, term dest_address, term dest_port, term data)
 {
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(struct sockaddr_in));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(socket_tuple_to_addr(dest_address));
-    addr.sin_port = htons(term_to_int32(dest_port));
+    struct sockaddr_storage addr;
+    socklen_t addr_len = 0;
+    if (!socket_term_to_sockaddr(dest_address, (uint16_t) term_to_int32(dest_port), socket_data->domain,
+            &addr, &addr_len)) {
+        return port_create_error_tuple(ctx, BADARG_ATOM);
+    }
     char *buf;
     size_t len;
     if (term_is_binary(data)) {
@@ -680,14 +745,14 @@ term socket_driver_do_sendto(Context *ctx, term dest_address, term dest_port, te
     } else {
         return port_create_error_tuple(ctx, BADARG_ATOM);
     }
-    int sent_data = sendto(socket_data->sockfd, buf, len, 0, (struct sockaddr *) &addr, sizeof(addr));
+    int sent_data = sendto(socket_data->sockfd, buf, len, 0, (struct sockaddr *) &addr, addr_len);
     if (term_is_list(data)) {
         free(buf);
     }
     if (sent_data == -1) {
         return port_create_sys_error_tuple(ctx, SENDTO_ATOM, errno);
     } else {
-        TRACE("socket_driver_do_sendto: sent data with len: %li, to: %i, port: %i\n", len, ntohl(addr.sin_addr.s_addr), ntohs(addr.sin_port));
+        TRACE("socket_driver_do_sendto: sent data with len: %li, port: %i\n", len, term_to_int32(dest_port));
         term sent_atom = term_from_int(sent_data);
         return port_create_ok_tuple(ctx, sent_atom);
     }
@@ -860,7 +925,7 @@ static EventListener *active_recvfrom_callback(GlobalContext *glb, EventListener
     //
     // receive the data
     //
-    struct sockaddr_in clientaddr;
+    struct sockaddr_storage clientaddr;
     socklen_t clientlen = sizeof(clientaddr);
     ssize_t len = recvfrom(listener->base.fd, buf, listener->buf_size, 0, (struct sockaddr *) &clientaddr, &clientlen);
     Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
@@ -889,16 +954,17 @@ static EventListener *active_recvfrom_callback(GlobalContext *glb, EventListener
         } else {
             ensure_packet_avail = len * 2;
         }
-        // {udp, {Moniker :: atom(), pid(), Module :: module()}, Address :: {int,int,int,int}, Port :: integer(), binary()}
+        // {udp, wrapper, Address, Port, packet}
         Heap heap;
-        size_t requested_size = TUPLE_SIZE(5) + TUPLE_SIZE(3) + TUPLE_SIZE(4) + ensure_packet_avail;
+        size_t requested_size = TUPLE_SIZE(5) + TUPLE_SIZE(3) + INET_ADDR6_TUPLE_SIZE + ensure_packet_avail;
         if (UNLIKELY(memory_init_heap(&heap, requested_size) != MEMORY_GC_OK)) {
             fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
             AVM_ABORT();
         }
         term pid = socket_data->controlling_process;
-        term addr = socket_heap_tuple_from_addr(&heap, htonl(clientaddr.sin_addr.s_addr));
-        term port = term_from_int28(htons(clientaddr.sin_port));
+        term addr;
+        term port;
+        socket_peer_from_sockaddr(&clientaddr, clientlen, &heap, &addr, &port);
         term packet = socket_create_packet_term(buf, len, socket_data->binary, &heap, glb);
         term socket_pid = term_port_from_local_process_id(ctx->process_id);
         term socket_wrapper = create_udp_socket_wrapper(socket_pid, &heap, glb);
@@ -933,7 +999,7 @@ static EventListener *passive_recvfrom_callback(GlobalContext *glb, EventListene
     //
     // receive the data
     //
-    struct sockaddr_in clientaddr;
+    struct sockaddr_storage clientaddr;
     socklen_t clientlen = sizeof(clientaddr);
     ssize_t len = recvfrom(listener->base.fd, buf, buf_size, flags, (struct sockaddr *) &clientaddr, &clientlen);
     Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
@@ -958,16 +1024,17 @@ static EventListener *passive_recvfrom_callback(GlobalContext *glb, EventListene
         } else {
             ensure_packet_avail = len * 2;
         }
-        // {Ref, {ok, {{int,int,int,int}, int, binary}}}
+        // {Ref, {ok, {Address, Port, packet}}}
         Heap heap;
-        if (UNLIKELY(memory_init_heap(&heap, 20 + ensure_packet_avail) != MEMORY_GC_OK)) {
+        if (UNLIKELY(memory_init_heap(&heap, 20 + INET_ADDR6_TUPLE_SIZE + ensure_packet_avail) != MEMORY_GC_OK)) {
             fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
             AVM_ABORT();
         }
         term pid = listener->pid;
         term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
-        term addr = socket_heap_tuple_from_addr(&heap, htonl(clientaddr.sin_addr.s_addr));
-        term port = term_from_int28(htons(clientaddr.sin_port));
+        term addr;
+        term port;
+        socket_peer_from_sockaddr(&clientaddr, clientlen, &heap, &addr, &port);
         term packet = socket_create_packet_term(buf, len, socket_data->binary, &heap, glb);
         term addr_port_packet = port_heap_create_tuple3(&heap, addr, port, packet);
         term payload = port_heap_create_ok_tuple(&heap, addr_port_packet);
@@ -1061,6 +1128,7 @@ static EventListener *accept_callback(GlobalContext *glb, EventListener *base_li
         SocketDriverData *new_socket_data = socket_driver_create_data();
         new_socket_data->sockfd = fd;
         new_socket_data->proto = socket_data->proto;
+        new_socket_data->domain = socket_data->domain;
         new_socket_data->active = socket_data->active;
         new_socket_data->binary = socket_data->binary;
         new_socket_data->buffer = socket_data->buffer;

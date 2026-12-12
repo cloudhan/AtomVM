@@ -2,6 +2,7 @@
  * This file is part of AtomVM.
  *
  * Copyright 2023 by Fred Dushin <fred@dushin.net>
+ * Copyright 2026 AtomVM contributors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,8 +22,15 @@
 #ifndef __OTP_SOCKET_PLATFORM_H__
 #define __OTP_SOCKET_PLATFORM_H__
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <unistd.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define AVM_LOGD(tag, format, ...) \
     ;
@@ -37,5 +45,42 @@
     fprintf(stderr, "E %s: " format " (%s:%i)\n", tag, ##__VA_ARGS__, __FILE__, __LINE__);
 
 bool otp_socket_platform_supports_peek(void);
+
+static inline void otp_socket_platform_init(void)
+{
+}
+
+static inline int otp_socket_os_close(int fd)
+{
+    return close(fd);
+}
+
+static inline int otp_socket_os_set_nonblock(int fd)
+{
+    return fcntl(fd, F_SETFL, O_NONBLOCK);
+}
+
+static inline void otp_socket_os_capture_error(void)
+{
+    /* errno already set by the failed POSIX call. */
+}
+
+static inline int otp_socket_os_errno(void)
+{
+    return errno;
+}
+
+static inline bool otp_socket_os_is_would_block(int err)
+{
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+    return err == EAGAIN || err == EWOULDBLOCK;
+#else
+    return err == EAGAIN;
+#endif
+}
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

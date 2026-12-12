@@ -1024,7 +1024,7 @@ DEFINE_MATH_NIF(tanh)
 // Handle optional nifs
 #if HAVE_OPEN && HAVE_CLOSE
 #define IF_HAVE_OPEN_CLOSE(expr) (expr)
-#if HAVE_EXECVE
+#if HAVE_EXECVE || HAVE_PLATFORM_PROCESS
 #define IF_HAVE_EXECVE(expr) (expr)
 #else
 #define IF_HAVE_EXECVE(expr) NULL
@@ -1978,6 +1978,16 @@ static struct tm *tzstr_localtime_r(
 
     struct tm *localtime;
 
+#if defined(_WIN32)
+    /*
+     * MSVC CRT does not honor IANA zone names via TZ. Use Windows Dynamic
+     * Time Zone conversion for named zones; system localtime for default.
+     */
+    if (tzstr) {
+        return win32_localtime_tz(timer, result, tzstr);
+    }
+#endif
+
 #if !AVM_TZ_USE_SETENV_FALLBACK
     char *tz_env_entry = NULL;
     if (tzstr) {
@@ -2684,7 +2694,7 @@ static term integer_to_buf(Context *ctx, int argc, term argv[], char *tmp_buf, s
 static term nif_erlang_integer_to_binary_2(Context *ctx, int argc, term argv[])
 {
     size_t tmp_buf_size = INT64_WRITE_TO_ASCII_BUF_LEN;
-    char tmp_buf[tmp_buf_size];
+    char tmp_buf[INT64_WRITE_TO_ASCII_BUF_LEN];
 
     char *int_buf;
     size_t int_len;
@@ -2711,7 +2721,7 @@ static term nif_erlang_integer_to_binary_2(Context *ctx, int argc, term argv[])
 static term nif_erlang_integer_to_list_2(Context *ctx, int argc, term argv[])
 {
     size_t tmp_buf_size = INT64_WRITE_TO_ASCII_BUF_LEN;
-    char tmp_buf[tmp_buf_size];
+    char tmp_buf[INT64_WRITE_TO_ASCII_BUF_LEN];
 
     char *int_buf;
     size_t int_len;

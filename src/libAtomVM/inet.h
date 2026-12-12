@@ -2,6 +2,7 @@
  * This file is part of AtomVM.
  *
  * Copyright 2023 by Paul Guyot <pguyot@kallisys.net>
+ * Copyright 2026 AtomVM contributors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,26 +24,35 @@
 
 #include <interop.h>
 #include <memory.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define INET_ADDR4_TUPLE_SIZE TUPLE_SIZE(4)
+#define INET_ADDR6_TUPLE_SIZE TUPLE_SIZE(8)
 
 enum inet_domain
 {
     InetInvalidDomain = 0,
-    InetDomain
+    InetDomain,
+    Inet6Domain
 };
 
 /**
  * @brief Parse an inet domain atom
  * @param domain the inet domain atom
  * @param global the global context
- * @returns InetDomain or InetInvalidDomain
+ * @returns InetDomain, Inet6Domain, or InetInvalidDomain
  */
 enum inet_domain inet_atom_to_domain(term domain, GlobalContext *global);
+
+/**
+ * @brief Convert an inet domain enum to the matching atom
+ */
+term inet_domain_to_atom(enum inet_domain domain, GlobalContext *global);
 
 enum inet_type
 {
@@ -99,6 +109,30 @@ uint32_t inet_addr4_to_uint32(term addr_tuple);
  * are free on the heap.
  */
 term inet_make_addr4(uint32_t addr, Heap *heap);
+
+/**
+ * @brief Make an inet IPv6 address tuple from 16 network-order bytes
+ * @param addr  16-byte IPv6 address in network byte order
+ * @param heap  the heap to build the tuple in
+ * @returns 8-tuple of 0..65535 (OTP ip6_address())
+ * @details Requires INET_ADDR6_TUPLE_SIZE free terms on the heap.
+ */
+term inet_make_addr6(const uint8_t addr[16], Heap *heap);
+
+/**
+ * @brief Parse an IPv6 8-tuple into 16 network-order bytes
+ * @param addr_tuple 8-tuple of integers 0..65535
+ * @param out        output buffer (16 bytes)
+ * @returns true if the term is a valid IPv6 address tuple
+ */
+bool inet_addr6_to_bytes(term addr_tuple, uint8_t out[16]);
+
+/**
+ * @brief Classify a term as IPv4 or IPv6 address tuple
+ * @param addr address term (4- or 8-tuple)
+ * @returns InetDomain, Inet6Domain, or InetInvalidDomain
+ */
+enum inet_domain inet_addr_term_to_domain(term addr);
 
 #ifdef __cplusplus
 }

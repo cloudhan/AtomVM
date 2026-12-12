@@ -404,6 +404,49 @@ static int buf16_to_int64(
 #endif
 }
 
+#if defined(__GNUC__)
+#define AVM_UTILS_MUL_OVERFLOW(a, b, res) __builtin_mul_overflow((a), (b), (res))
+#define AVM_UTILS_ADD_OVERFLOW(a, b, res) __builtin_add_overflow((a), (b), (res))
+#else
+static inline int avm_utils_mul_overflow_i64(int64_t a, int64_t b, int64_t *res)
+{
+    if (a > 0) {
+        if (b > 0) {
+            if (a > INT64_MAX / b) {
+                return 1;
+            }
+        } else if (b < 0) {
+            if (b < INT64_MIN / a) {
+                return 1;
+            }
+        }
+    } else if (a < 0) {
+        if (b > 0) {
+            if (a < INT64_MIN / b) {
+                return 1;
+            }
+        } else if (b < 0) {
+            if (a < INT64_MAX / b) {
+                return 1;
+            }
+        }
+    }
+    *res = a * b;
+    return 0;
+}
+
+static inline int avm_utils_add_overflow_i64(int64_t a, int64_t b, int64_t *res)
+{
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+        return 1;
+    }
+    *res = a + b;
+    return 0;
+}
+#define AVM_UTILS_MUL_OVERFLOW(a, b, res) avm_utils_mul_overflow_i64((a), (b), (res))
+#define AVM_UTILS_ADD_OVERFLOW(a, b, res) avm_utils_add_overflow_i64((a), (b), (res))
+#endif
+
 static int bufn_to_int64(const char buf[], size_t buf_len, size_t first_digit_index, bool negative,
     unsigned int base, int64_t *out)
 {
@@ -417,21 +460,21 @@ static int bufn_to_int64(const char buf[], size_t buf_len, size_t first_digit_in
             return -1;
         }
         int64_t maybe_overflowed_mul;
-        if (__builtin_mul_overflow(acc, base, &maybe_overflowed_mul)) {
+        if (AVM_UTILS_MUL_OVERFLOW(acc, (int64_t) base, &maybe_overflowed_mul)) {
             *out = acc;
-            return i;
+            return (int) i;
         }
         intptr_t signed_digit = negative ? -((intptr_t) digit_val) : (intptr_t) digit_val;
         int64_t maybe_overflowed_add;
-        if (__builtin_add_overflow(maybe_overflowed_mul, signed_digit, &maybe_overflowed_add)) {
+        if (AVM_UTILS_ADD_OVERFLOW(maybe_overflowed_mul, (int64_t) signed_digit, &maybe_overflowed_add)) {
             *out = acc;
-            return i;
+            return (int) i;
         }
         acc = maybe_overflowed_add;
     }
 
     *out = acc;
-    return i;
+    return (int) i;
 }
 
 int int64_parse_ascii_buf(const char buf[], size_t buf_len, unsigned int base,

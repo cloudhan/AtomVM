@@ -80,6 +80,8 @@ get_non_networking_tests(_OTPVersion) ->
         test_os,
         test_file,
         test_filename,
+        test_string,
+        test_sys,
         test_serial_dist,
         test_uart,
         test_serial_dist_socat

@@ -36,7 +36,9 @@
     | {timeout, timeout()}
     | list
     | binary
-    | {binary, boolean()}.
+    | {binary, boolean()}
+    | inet
+    | inet6.
 
 -type listen_option() :: option().
 -type connect_option() :: option().
@@ -61,24 +63,59 @@ connect({_A, _B, _C, _D} = Address, Port, Params0) ->
         end,
     Socket = open_port({spawn, "socket"}, []),
     Params = merge(Params0, ?DEFAULT_PARAMS),
-    connect(Socket, normalize_address(Address0), Port, Params);
+    connect(Socket, normalize_address(Address0), Port, with_domain(Params));
+connect({_A, _B, _C, _D, _E, _F, _G, _H} = Address, Port, Params0) ->
+    Address0 =
+        case is_valid_ip_range(Address) of
+            true ->
+                Address;
+            false ->
+                error(badarg)
+        end,
+    Socket = open_port({spawn, "socket"}, []),
+    Params = merge([inet6 | Params0], ?DEFAULT_PARAMS),
+    connect(Socket, normalize_address(Address0), Port, with_domain(Params));
 connect(Address, Port, Params0) when is_atom(Address) ->
     Socket = open_port({spawn, "socket"}, []),
     Params = merge(Params0, ?DEFAULT_PARAMS),
-    connect(Socket, normalize_address(Address), Port, Params);
+    connect(Socket, normalize_address(Address), Port, with_domain(Params));
 connect(Address, Port, Params0) when is_list(Address) ->
     Socket = open_port({spawn, "socket"}, []),
     Params = merge(Params0, ?DEFAULT_PARAMS),
-    connect(Socket, Address, Port, Params);
+    connect(Socket, Address, Port, with_domain(Params));
 connect(_Address, _Port, _Params) ->
     error(badarg).
 
 %% @hidden
 -spec send(Socket :: inet:socket(), Packet :: packet()) -> ok | {error, Reason :: reason()}.
 send(Socket, Packet) ->
-    case call(Socket, {send, Packet}) of
-        {ok, _Len} ->
+    Bin =
+        case is_binary(Packet) of
+            true -> Packet;
+            false -> iolist_to_binary(Packet)
+        end,
+    send_all(Socket, Bin).
+
+send_all(_Socket, <<>>) ->
+    ok;
+send_all(Socket, Bin) ->
+    case call(Socket, {send, Bin}) of
+        {ok, Len} when Len >= byte_size(Bin) ->
             ok;
+        {ok, Len} when Len > 0 ->
+            <<_:Len/binary, Rest/binary>> = Bin,
+            send_all(Socket, Rest);
+        {ok, 0} ->
+            timer:sleep(1),
+            send_all(Socket, Bin);
+        {error, eagain} ->
+            timer:sleep(1),
+            send_all(Socket, Bin);
+        {error, {send, Err}} when
+            Err =:= 11; Err =:= 35; Err =:= 140; Err =:= 10035
+        ->
+            timer:sleep(1),
+            send_all(Socket, Bin);
         Error ->
             Error
     end.
@@ -90,10 +127,12 @@ recv(Socket, Length) ->
     recv(Socket, Length, infinity).
 
 %% @hidden
--spec recv(Socket :: inet:socket(), Length :: non_neg_integer(), Timeout :: non_neg_integer()) ->
+-spec recv(Socket :: inet:socket(), Length :: non_neg_integer(), Timeout :: timeout()) ->
     {ok, packet()} | {error, Reason :: reason()}.
 recv(Socket, Length, Timeout) ->
-    call(Socket, {recv, Length, Timeout}).
+    %% Timeout is enforced by the driver on Windows (IOCP deadline) and by
+    %% port:call/3 as a portable upper bound (same pattern as gen_udp_inet).
+    call(Socket, {recv, Length, Timeout}, Timeout).
 
 %% @hidden
 -spec listen(Port :: inet:port_number(), Options :: [listen_option()]) ->
@@ -107,7 +146,7 @@ listen(Port, Options) ->
         {controlling_process, self()},
         {port, Port},
         {backlog, 5}
-        | Params
+        | with_domain(Params)
     ],
     case call(Socket, {init, InitParams}) of
         ok ->
@@ -127,7 +166,7 @@ accept(ListenSocket) ->
 -spec accept(ListenSocket :: inet:socket(), Timeout :: timeout()) ->
     {ok, Socket :: inet:socket()} | {error, Reason :: reason()}.
 accept(ListenSocket, Timeout) ->
-    case call(ListenSocket, {accept, Timeout}) of
+    case call(ListenSocket, {accept, Timeout}, Timeout) of
         {ok, Socket} when is_pid(Socket) ->
             {ok, Socket};
         ErrorReason ->
@@ -222,9 +261,21 @@ normalize_address({A, B, C, D}) when
         integer_to_list(B) ++
         "." ++
         integer_to_list(C) ++
-        "." ++ integer_to_list(D).
+        "." ++ integer_to_list(D);
+normalize_address({_A, _B, _C, _D, _E, _F, _G, _H} = Addr) ->
+    case inet:ntoa(Addr) of
+        Str when is_list(Str) -> Str;
+        {error, einval} -> error(badarg)
+    end.
 
-%% TODO IPv6
+%% @private Map bare inet/inet6 option atoms to {domain, ...} for the C driver.
+with_domain(Params) ->
+    case lists:member(inet6, Params) of
+        true ->
+            [{domain, inet6} | lists:filter(fun(X) -> X =/= inet6 andalso X =/= inet end, Params)];
+        false ->
+            [{domain, inet} | lists:filter(fun(X) -> X =/= inet end, Params)]
+    end.
 
 %% @private
 is_valid_ip_range({A, B, C, D}) when
@@ -232,6 +283,17 @@ is_valid_ip_range({A, B, C, D}) when
         is_integer(B) andalso B >= 0 andalso B < 256 andalso
         is_integer(C) andalso C >= 0 andalso C < 256 andalso
         is_integer(D) andalso D >= 0 andalso D < 256
+->
+    true;
+is_valid_ip_range({A, B, C, D, E, F, G, H}) when
+    is_integer(A) andalso A >= 0 andalso A =< 65535 andalso
+        is_integer(B) andalso B >= 0 andalso B =< 65535 andalso
+        is_integer(C) andalso C >= 0 andalso C =< 65535 andalso
+        is_integer(D) andalso D >= 0 andalso D =< 65535 andalso
+        is_integer(E) andalso E >= 0 andalso E =< 65535 andalso
+        is_integer(F) andalso F >= 0 andalso F =< 65535 andalso
+        is_integer(G) andalso G >= 0 andalso G =< 65535 andalso
+        is_integer(H) andalso H >= 0 andalso H =< 65535
 ->
     true;
 is_valid_ip_range(_Address) ->
@@ -243,7 +305,11 @@ is_valid_ip_range(_Address) ->
 
 %% @private
 call(Port, Msg) ->
-    case port:call(Port, Msg) of
+    call(Port, Msg, infinity).
+
+%% @private
+call(Port, Msg, Timeout) ->
+    case port:call(Port, Msg, Timeout) of
         {error, noproc} -> {error, closed};
         out_of_memory -> {error, enomem};
         Result -> Result

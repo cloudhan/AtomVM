@@ -35,7 +35,9 @@
     | {timeout, timeout()}
     | list
     | binary
-    | {binary, boolean()}.
+    | {binary, boolean()}
+    | inet
+    | inet6.
 
 -define(DEFAULT_PARAMS, [{active, true}, {buffer, 128}, {timeout, infinity}]).
 
@@ -49,7 +51,7 @@ open(PortNum) ->
     {ok, inet:socket()} | {error, Reason :: reason()}.
 open(PortNum, Options) ->
     DriverPid = open_port({spawn, "socket"}, []),
-    Params = merge(Options, ?DEFAULT_PARAMS),
+    Params = with_domain(merge(Options, ?DEFAULT_PARAMS)),
     init(DriverPid, PortNum, Params).
 
 %% @hidden
@@ -120,6 +122,15 @@ init(DriverPid, PortNum, Params) ->
         ErrorReason ->
             %% TODO close port
             ErrorReason
+    end.
+
+%% @private Map bare inet/inet6 option atoms to {domain, ...} for the C driver.
+with_domain(Params) ->
+    case lists:member(inet6, Params) of
+        true ->
+            [{domain, inet6} | lists:filter(fun(X) -> X =/= inet6 andalso X =/= inet end, Params)];
+        false ->
+            [{domain, inet} | lists:filter(fun(X) -> X =/= inet end, Params)]
     end.
 
 %% TODO implement this in lists

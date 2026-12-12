@@ -48,6 +48,8 @@
     | list
     | binary
     | {binary, boolean()}
+    | inet
+    | inet6
     | {ifaddr, inet:ip_address()}.
 
 -define(DEFAULT_OPTIONS, #{
@@ -66,16 +68,18 @@ open(Port) ->
     {ok, inet:socket()} | {error, Reason :: reason()}.
 open(Port, Options) ->
     ControllingProcess = self(),
-    case socket:open(inet, dgram, udp) of
+    Family = select_family(Options),
+    case socket:open(Family, dgram, udp) of
         {ok, Socket} ->
             EffectiveOptions = maps:merge(?DEFAULT_OPTIONS, proplist_to_map(Options)),
             Addr = maps:get(ifaddr, EffectiveOptions, any),
-            case socket:bind(Socket, #{family => inet, addr => Addr, port => Port}) of
+            case socket:bind(Socket, #{family => Family, addr => Addr, port => Port}) of
                 ok ->
                     gen_server:start_link(
-                        ?MODULE, {Socket, ControllingProcess, EffectiveOptions}, []
+                        ?MODULE, {Socket, ControllingProcess, EffectiveOptions#{family => Family}}, []
                     );
                 BindError ->
+                    socket:close(Socket),
                     BindError
             end;
         OpenError ->
@@ -170,8 +174,9 @@ init({Socket, ControllingProcess, Options}) ->
 
 %% @hidden
 handle_call({sendto, Address, Port, Packet}, _From, State) ->
+    Family = maps:get(family, State#state.options, inet),
     Dest = #{
-        family => inet,
+        family => Family,
         port => Port,
         addr => Address
     },
@@ -289,6 +294,13 @@ terminate(Reason, State) ->
 %%
 
 %% @private
+select_family(Options) ->
+    case lists:member(inet6, Options) of
+        true -> inet6;
+        false -> inet
+    end.
+
+%% @private
 proplist_to_map(PropList) ->
     proplist_to_map(PropList, #{}).
 
@@ -361,7 +373,25 @@ handle_passive_recvfrom(State, From, Length, _Timeout) ->
 
 %% @private
 call(Pid, Request) ->
-    gen_server:call(Pid, Request, infinity).
+    try
+        gen_server:call(Pid, Request, infinity)
+    catch
+        %% Double-close / post-close ops: match OTP port-driver behavior.
+        exit:{noproc, _} ->
+            closed_call_result(Request);
+        exit:{{noproc, _}, _} ->
+            closed_call_result(Request);
+        exit:{normal, _} ->
+            closed_call_result(Request)
+    end.
+
+%% @private
+closed_call_result(close) ->
+    ok;
+closed_call_result({recvfrom, _Length, _Timeout}) ->
+    {error, closed};
+closed_call_result(_Request) ->
+    {error, closed}.
 
 %% @private
 maybe_encode_binary(Options, Data) ->

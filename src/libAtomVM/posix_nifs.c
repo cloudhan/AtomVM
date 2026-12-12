@@ -66,10 +66,14 @@
 #if HAVE_EXECVE
 extern char **environ;
 #endif
+#if HAVE_PLATFORM_PROCESS
+#include "platform_process.h"
+#endif
 
 term posix_errno_to_term(int err, GlobalContext *glb)
 {
-#if HAVE_OPEN && HAVE_CLOSE || defined(HAVE_CLOCK_SETTIME) || defined(HAVE_SETTIMEOFDAY)
+#if HAVE_OPEN && HAVE_CLOSE || defined(HAVE_CLOCK_SETTIME) || defined(HAVE_SETTIMEOFDAY) \
+    || defined(HAVE_SOCKET)
     // These are defined in SUSv1
     term result;
     switch (err) {
@@ -77,6 +81,9 @@ term posix_errno_to_term(int err, GlobalContext *glb)
             result = globalcontext_make_atom(glb, ATOM_STR("\x6", "eacces"));
             break;
         case EAGAIN:
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
             result = globalcontext_make_atom(glb, ATOM_STR("\x6", "eagain"));
             break;
         case EBADF:
@@ -85,9 +92,11 @@ term posix_errno_to_term(int err, GlobalContext *glb)
         case EBUSY:
             result = globalcontext_make_atom(glb, ATOM_STR("\x5", "ebusy"));
             break;
+#ifdef EDQUOT
         case EDQUOT:
             result = globalcontext_make_atom(glb, ATOM_STR("\x6", "edquot"));
             break;
+#endif
         case EEXIST:
             result = globalcontext_make_atom(glb, ATOM_STR("\x6", "eexist"));
             break;
@@ -172,6 +181,41 @@ term posix_errno_to_term(int err, GlobalContext *glb)
         case ENOTEMPTY:
             result = globalcontext_make_atom(glb, ATOM_STR("\x9", "enotempty"));
             break;
+#ifdef ECONNRESET
+        case ECONNRESET:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xA", "econnreset"));
+            break;
+#endif
+#ifdef ECONNABORTED
+        case ECONNABORTED:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xC", "econnaborted"));
+            break;
+#endif
+#ifdef ECONNREFUSED
+        case ECONNREFUSED:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xB", "econnrefused"));
+            break;
+#endif
+#ifdef EINPROGRESS
+        case EINPROGRESS:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xA", "einprogress"));
+            break;
+#endif
+#ifdef ETIMEDOUT
+        case ETIMEDOUT:
+            result = globalcontext_make_atom(glb, ATOM_STR("\x8", "etimedout"));
+            break;
+#endif
+#ifdef EADDRINUSE
+        case EADDRINUSE:
+            result = globalcontext_make_atom(glb, ATOM_STR("\x9", "eaddrinuse"));
+            break;
+#endif
+#ifdef ENOPROTOOPT
+        case ENOPROTOOPT:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xA", "enoprotoopt"));
+            break;
+#endif
         default:
             return term_from_int(err);
     }
@@ -300,6 +344,11 @@ static term nif_atomvm_posix_open(Context *ctx, int argc, term argv[])
     term flags = argv[1];
     VALIDATE_VALUE(flags, term_is_list);
     int posix_flags = O_NONBLOCK; // Always be non-blocking
+#if defined(O_BINARY)
+    posix_flags |= O_BINARY;
+#elif defined(_O_BINARY)
+    posix_flags |= _O_BINARY;
+#endif
     while (term_is_nonempty_list(flags)) {
         term flag = term_get_list_head(flags);
         VALIDATE_VALUE(flag, term_is_atom);
@@ -785,7 +834,7 @@ static term nif_atomvm_posix_select_stop(Context *ctx, int argc, term argv[])
     return OK_ATOM;
 }
 
-#if HAVE_EXECVE
+#if HAVE_EXECVE || HAVE_PLATFORM_PROCESS
 static void free_string_list(char **list)
 {
     if (IS_NULL_PTR(list)) {
@@ -844,20 +893,45 @@ static term nif_atomvm_subprocess(Context *ctx, int argc, term argv[])
         free(path);
         RAISE_ERROR(BADARG_ATOM);
     }
-    char **envp;
     char **envp_array = NULL;
-    if (argv[2] == UNDEFINED_ATOM) {
-        envp = environ;
-    } else {
+    if (argv[2] != UNDEFINED_ATOM) {
         envp_array = parse_string_list(argv[2]);
         if (IS_NULL_PTR(envp_array)) {
             free(path);
             free_string_list(args);
             RAISE_ERROR(BADARG_ATOM);
         }
-        envp = envp_array;
     }
 
+#if HAVE_PLATFORM_PROCESS
+    int32_t pid32 = 0;
+    int stdout_fd = -1;
+    /* NULL envp → inherit process environment (CreateProcess). */
+    int r = platform_process_spawn(
+        path, (char *const *) args, (char *const *) envp_array, &pid32, &stdout_fd);
+    free(path);
+    free_string_list(args);
+    free_string_list(envp_array);
+    if (r != 0) {
+        return error_tuple_maybe_gc(r, ctx);
+    }
+    if (UNLIKELY(memory_ensure_free_opt(ctx, TUPLE_SIZE(3) + TERM_BOXED_REFERENCE_RESOURCE_SIZE,
+                     MEMORY_CAN_SHRINK)
+            != MEMORY_GC_OK)) {
+        close(stdout_fd);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    term stdout_term = make_posix_fd_resource(ctx, stdout_fd);
+    if (term_is_invalid_term(stdout_term)) {
+        return stdout_term;
+    }
+    term result = term_alloc_tuple(3, &ctx->heap);
+    term_put_tuple_element(result, 0, OK_ATOM);
+    term_put_tuple_element(result, 1, term_from_int(pid32));
+    term_put_tuple_element(result, 2, stdout_term);
+    return result;
+#else
+    char **envp = (envp_array != NULL) ? envp_array : environ;
     int pstdout[2];
     int r = pipe(pstdout);
     if (r < 0) {
@@ -950,8 +1024,9 @@ static term nif_atomvm_subprocess(Context *ctx, int argc, term argv[])
     term_put_tuple_element(result, 2, stdout_term);
 
     return result;
+#endif /* !HAVE_PLATFORM_PROCESS */
 }
-#endif
+#endif /* HAVE_EXECVE || HAVE_PLATFORM_PROCESS */
 #endif
 
 #if HAVE_MKFIFO
@@ -1829,7 +1904,7 @@ const struct Nif atomvm_posix_select_stop_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_atomvm_posix_select_stop
 };
-#if HAVE_EXECVE
+#if HAVE_EXECVE || HAVE_PLATFORM_PROCESS
 const struct Nif atomvm_subprocess_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_atomvm_subprocess

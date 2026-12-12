@@ -36,19 +36,23 @@
 #include <refc_binary.h>
 #include <scheduler.h>
 #include <smp.h>
+#include <string.h>
 #include <sys.h>
 #include <term.h>
 #include <utils.h>
 
-// We use errno to report errors with both BSD Sockets and LWIP
+// We use errno / platform-mapped socket errors for BSD and LWIP paths.
 #include <errno.h>
 
 #if OTP_SOCKET_BSD
-#include <fcntl.h>
+/* OS socket headers + thin close/nonblock/errno helpers live in the platform
+ * header (POSIX on Unix, Winsock2 on generic_win32). Avoid hard-coded _WIN32
+ * call sites here; use otp_socket_os_*. */
+#include <otp_socket_platform.h>
+#if !defined(_WIN32)
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <unistd.h>
-
+#endif
 #if HAVE_SIGNAL
 #include <signal.h>
 #endif
@@ -155,6 +159,8 @@ static void tcp_err_cb(void *arg, err_t err);
 struct SocketResource
 {
     int fd;
+    /** PF_INET or PF_INET6 — needed for any/loopback bind without an address tuple. */
+    int domain;
     uint64_t socket_ref_ticks;
     uint64_t select_ref_ticks;
     int32_t selecting_process_id;
@@ -262,7 +268,7 @@ static void socket_dtor(ErlNifEnv *caller_env, void *obj)
     TRACE("socket_dtor called on resource=%p\n", (void *) rsrc_obj);
 #if OTP_SOCKET_BSD
     if (rsrc_obj->fd != CLOSED_FD) {
-        close(rsrc_obj->fd);
+        otp_socket_os_close(rsrc_obj->fd);
         rsrc_obj->fd = CLOSED_FD;
     }
 #elif OTP_SOCKET_LWIP
@@ -426,6 +432,9 @@ static void select_event_send_notification_from_handler(struct SocketResource *r
 // register the socket_fd resource type
 void otp_socket_init(GlobalContext *global)
 {
+#if OTP_SOCKET_BSD
+    otp_socket_platform_init();
+#endif
     ErlNifEnv env;
     erl_nif_env_partial_init_from_globalcontext(&env, global);
     socket_resource_type = enif_init_resource_type(&env, "socket_fd", &SocketResourceTypeInit, ERL_NIF_RT_CREATE, NULL);
@@ -449,12 +458,101 @@ static inline int get_domain(GlobalContext *global, term domain_term, bool *ok)
         case InetDomain:
             return PF_INET;
 
+#if OTP_SOCKET_BSD
+        case Inet6Domain:
+            return PF_INET6;
+#endif
+
         default:
             AVM_LOGW(TAG, "Unsupported domain.");
             *ok = false;
             return -1;
     }
 }
+
+#if OTP_SOCKET_BSD
+/**
+ * @brief Build sockaddr from an address term (4-/8-tuple, any, loopback) and port.
+ * @param domain PF_INET or PF_INET6 for any/loopback atoms
+ * @returns true on success; false if the address is invalid for @p domain
+ */
+static bool otp_socket_term_to_sockaddr(GlobalContext *global, term addr, uint16_t port_u16, int domain,
+    struct sockaddr_storage *ss, socklen_t *addr_len)
+{
+    memset(ss, 0, sizeof(*ss));
+    if (domain == PF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) ss;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port_u16);
+        if (globalcontext_is_term_equal_to_atom_string(global, addr, any_atom)) {
+            sin6->sin6_addr = in6addr_any;
+        } else if (globalcontext_is_term_equal_to_atom_string(global, addr, loopback_atom)) {
+            sin6->sin6_addr = in6addr_loopback;
+        } else if (inet_addr_term_to_domain(addr) == Inet6Domain) {
+            uint8_t bytes[16];
+            if (!inet_addr6_to_bytes(addr, bytes)) {
+                return false;
+            }
+            memcpy(&sin6->sin6_addr, bytes, 16);
+        } else {
+            return false;
+        }
+        *addr_len = sizeof(struct sockaddr_in6);
+        return true;
+    }
+
+    struct sockaddr_in *sin = (struct sockaddr_in *) ss;
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons(port_u16);
+    if (globalcontext_is_term_equal_to_atom_string(global, addr, any_atom)) {
+        sin->sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (globalcontext_is_term_equal_to_atom_string(global, addr, loopback_atom)) {
+        sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else if (inet_addr_term_to_domain(addr) == InetDomain) {
+        sin->sin_addr.s_addr = htonl(inet_addr4_to_uint32(addr));
+    } else {
+        return false;
+    }
+    *addr_len = sizeof(struct sockaddr_in);
+    return true;
+}
+
+/**
+ * @brief Encode peer/local address from sockaddr into an OTP address term.
+ * @details Requires free heap for INET_ADDR6_TUPLE_SIZE (covers IPv4 too).
+ */
+static term otp_socket_sockaddr_to_addr_term(const struct sockaddr_storage *ss, socklen_t addr_len, Heap *heap)
+{
+    if (ss->ss_family == AF_INET && addr_len >= (socklen_t) sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *) ss;
+        return inet_make_addr4(ntohl(sin->sin_addr.s_addr), heap);
+    }
+    if (ss->ss_family == AF_INET6 && addr_len >= (socklen_t) sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *) ss;
+        return inet_make_addr6(sin6->sin6_addr.s6_addr, heap);
+    }
+    return inet_make_addr4(0, heap);
+}
+
+static uint16_t otp_socket_sockaddr_port(const struct sockaddr_storage *ss, socklen_t addr_len)
+{
+    if (ss->ss_family == AF_INET && addr_len >= (socklen_t) sizeof(struct sockaddr_in)) {
+        return ntohs(((const struct sockaddr_in *) ss)->sin_port);
+    }
+    if (ss->ss_family == AF_INET6 && addr_len >= (socklen_t) sizeof(struct sockaddr_in6)) {
+        return ntohs(((const struct sockaddr_in6 *) ss)->sin6_port);
+    }
+    return 0;
+}
+
+static term otp_socket_sockaddr_family_atom(const struct sockaddr_storage *ss, GlobalContext *global)
+{
+    if (ss->ss_family == AF_INET6) {
+        return INET6_ATOM;
+    }
+    return INET_ATOM;
+}
+#endif
 
 static inline int get_type(GlobalContext *global, term type_term, bool *ok)
 {
@@ -523,11 +621,16 @@ static inline term make_error_tuple(term reason, Context *ctx)
 
 #if OTP_SOCKET_BSD
 /**
- * @brief Like make_error_tuple but using errno converted to an atom or an int
+ * @brief Like make_error_tuple but using last socket errno (POSIX or mapped WSA).
  */
+static inline term make_POSIX_error(int err, Context *ctx)
+{
+    return make_error_tuple(posix_errno_to_term(err, ctx->global), ctx);
+}
+
 static term make_errno_tuple(Context *ctx)
 {
-    return make_error_tuple(posix_errno_to_term(errno, ctx->global), ctx);
+    return make_POSIX_error(otp_socket_os_errno(), ctx);
 }
 #elif OTP_SOCKET_LWIP
 static term make_lwip_err_tuple(err_t err, Context *ctx)
@@ -579,6 +682,7 @@ static term nif_socket_open(Context *ctx, int argc, term argv[])
     }
 #endif
 #if OTP_SOCKET_BSD
+    rsrc_obj->domain = domain;
     rsrc_obj->fd = socket(domain, type, protocol);
     if (UNLIKELY(rsrc_obj->fd == -1 || rsrc_obj->fd == CLOSED_FD)) {
         AVM_LOGE(TAG, "Failed to initialize socket.");
@@ -586,12 +690,12 @@ static term nif_socket_open(Context *ctx, int argc, term argv[])
         enif_release_resource(rsrc_obj);
         return make_errno_tuple(ctx);
     } else {
-        TRACE("nif_socket_open: Created socket fd=%i\n", rsrc_obj->fd);
+        TRACE("nif_socket_open: Created socket fd=%i domain=%i\n", rsrc_obj->fd, domain);
         rsrc_obj->selecting_process_id = INVALID_PROCESS_ID;
 
         if (type != SOCK_STREAM) {
             // TCP sockets are made non-blocking after connect, for now.
-            if (UNLIKELY(fcntl(rsrc_obj->fd, F_SETFL, O_NONBLOCK) != 0)) {
+            if (UNLIKELY(otp_socket_os_set_nonblock(rsrc_obj->fd) != 0)) {
                 AVM_LOGE(TAG, "Unable to configure fd=%d to be non blocking.", rsrc_obj->fd);
                 return make_errno_tuple(ctx);
             }
@@ -780,7 +884,7 @@ static term nif_socket_close(Context *ctx, int argc, term argv[])
         }
 
         // Eventually close the socket
-        int res = close(rsrc_obj->fd);
+        int res = otp_socket_os_close(rsrc_obj->fd);
         if (UNLIKELY(res != 0)) {
             AVM_LOGW(TAG, "Failed to close socket %i", res);
         }
@@ -1308,7 +1412,11 @@ static term nif_socket_setopt(Context *ctx, int argc, term argv[])
             if (globalcontext_is_term_equal_to_atom_string(global, opt, reuseaddr_atom)) {
                 int option_value = (value == TRUE_ATOM);
 #if OTP_SOCKET_BSD
-                int res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_REUSEADDR, &option_value, sizeof(int));
+                int res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_REUSEADDR,
+                    (const void *) &option_value, sizeof(int));
+                if (UNLIKELY(res != 0)) {
+                    otp_socket_os_capture_error();
+                }
                 SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
                 if (UNLIKELY(res != 0)) {
                     return make_errno_tuple(ctx);
@@ -1343,13 +1451,25 @@ static term nif_socket_setopt(Context *ctx, int argc, term argv[])
                 struct linger sl;
                 sl.l_onoff = (onoff == TRUE_ATOM);
                 sl.l_linger = term_to_int(linger);
-                int res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_LINGER, &sl, sizeof(sl));
-                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+                int res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_LINGER, (const void *) &sl,
+                    sizeof(sl));
                 if (UNLIKELY(res != 0)) {
+                    otp_socket_os_capture_error();
+                    /* Winsock rejects SO_LINGER on UDP (WSAENOPROTOOPT); treat as no-op. */
+                    int err = otp_socket_os_errno();
+                    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+                    /* Windows rejects linger on UDP; Unix often accepts it. */
+                    if (err == EOPNOTSUPP
+#ifdef ENOPROTOOPT
+                        || err == ENOPROTOOPT
+#endif
+                    ) {
+                        return OK_ATOM;
+                    }
                     return make_errno_tuple(ctx);
-                } else {
-                    return OK_ATOM;
                 }
+                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+                return OK_ATOM;
 #elif OTP_SOCKET_LWIP
                 rsrc_obj->linger_on = (onoff == TRUE_ATOM);
                 rsrc_obj->linger_sec = term_to_int(linger);
@@ -1427,7 +1547,9 @@ static term nif_socket_setopt(Context *ctx, int argc, term argv[])
                     option_value.imr_multiaddr.s_addr = htonl(inet_addr4_to_uint32(multiaddr));
                     option_value.imr_interface.s_addr = htonl(inet_addr4_to_uint32(interface));
 
-                    int res = setsockopt(rsrc_obj->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &option_value, sizeof(option_value));
+                    /* Winsock wants const char *; POSIX accepts const void *. */
+                    int res = setsockopt(rsrc_obj->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                        (const char *) &option_value, (socklen_t) sizeof(option_value));
 
                     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
                     if (UNLIKELY(res != 0)) {
@@ -1505,17 +1627,34 @@ static term nif_socket_sockname(Context *ctx, int argc, term argv[])
     }
 
 #if OTP_SOCKET_BSD
-    struct sockaddr_in addr;
+    struct sockaddr_storage addr;
     socklen_t addrlen = sizeof(addr);
     int res = getsockname(rsrc_obj->fd, (struct sockaddr *) &addr, &addrlen);
 
     if (UNLIKELY(res != 0)) {
+        otp_socket_os_capture_error();
+        int err = otp_socket_os_errno();
         AVM_LOGE(TAG, "Unable to getsockname: fd=%i res=%i.", rsrc_obj->fd, res);
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_errno_tuple(ctx);
+        return make_POSIX_error(err, ctx);
     }
-    uint32_t ip4_u32 = ntohl(addr.sin_addr.s_addr);
-    uint16_t port_u16 = ntohs(addr.sin_port);
+    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+
+    // {ok, #{addr => ip_address(), port => integer()}}
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + term_map_size_in_terms(2) + INET_ADDR6_TUPLE_SIZE) != MEMORY_GC_OK)) {
+        AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    } else {
+        term address = otp_socket_sockaddr_to_addr_term(&addr, addrlen, &ctx->heap);
+        term port_number = term_from_int(otp_socket_sockaddr_port(&addr, addrlen));
+
+        term map = term_alloc_map(2, &ctx->heap);
+        term_set_map_assoc(map, 0, ADDR_ATOM, address);
+        term_set_map_assoc(map, 1, PORT_ATOM, port_number);
+        term return_value = port_create_tuple2(ctx, OK_ATOM, map);
+
+        return return_value;
+    }
 #elif OTP_SOCKET_LWIP
     uint32_t ip4_u32;
     uint16_t port_u16;
@@ -1528,7 +1667,6 @@ static term nif_socket_sockname(Context *ctx, int argc, term argv[])
         port_u16 = rsrc_obj->udp_pcb->local_port;
     }
     LWIP_END();
-#endif
     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
 
     // {ok, #{addr => {a,b,c,d}, port => integer()}}
@@ -1546,6 +1684,7 @@ static term nif_socket_sockname(Context *ctx, int argc, term argv[])
 
         return return_value;
     }
+#endif
 }
 
 //
@@ -1589,24 +1728,39 @@ static term nif_socket_peername(Context *ctx, int argc, term argv[])
 #endif
 
 #if OTP_SOCKET_BSD
-    struct sockaddr_in addr;
+    struct sockaddr_storage addr;
     socklen_t addrlen = sizeof(addr);
     int res = getpeername(rsrc_obj->fd, (struct sockaddr *) &addr, &addrlen);
 
     if (UNLIKELY(res != 0)) {
+        otp_socket_os_capture_error();
+        int err = otp_socket_os_errno();
         AVM_LOGE(TAG, "Unable to getpeername: fd=%i res=%i.", rsrc_obj->fd, res);
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_errno_tuple(ctx);
+        return make_POSIX_error(err, ctx);
     }
     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-    uint32_t ip4_u32 = ntohl(addr.sin_addr.s_addr);
-    uint16_t port_u16 = ntohs(addr.sin_port);
+
+    // {ok, #{addr => ip_address(), port => integer()}}
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + term_map_size_in_terms(2) + INET_ADDR6_TUPLE_SIZE) != MEMORY_GC_OK)) {
+        AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    } else {
+        term address = otp_socket_sockaddr_to_addr_term(&addr, addrlen, &ctx->heap);
+        term port_number = term_from_int(otp_socket_sockaddr_port(&addr, addrlen));
+
+        term map = term_alloc_map(2, &ctx->heap);
+        term_set_map_assoc(map, 0, ADDR_ATOM, address);
+        term_set_map_assoc(map, 1, PORT_ATOM, port_number);
+        term return_value = port_create_tuple2(ctx, OK_ATOM, map);
+
+        return return_value;
+    }
 #elif OTP_SOCKET_LWIP
     // TODO: support peername for "connected" UDP sockets
     uint32_t ip4_u32 = ntohl(ip_addr_get_ip4_u32(&rsrc_obj->tcp_pcb->remote_ip));
     uint16_t port_u16 = rsrc_obj->tcp_pcb->remote_port;
     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-#endif
 
     // {ok, #{addr => {a,b,c,d}, port => integer()}}
     if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + term_map_size_in_terms(2) + TUPLE_SIZE(4)) != MEMORY_GC_OK)) {
@@ -1623,6 +1777,7 @@ static term nif_socket_peername(Context *ctx, int argc, term argv[])
 
         return return_value;
     }
+#endif
 }
 
 //
@@ -1660,55 +1815,44 @@ static term nif_socket_bind(Context *ctx, int argc, term argv[])
     term sockaddr = argv[1];
 
 #if OTP_SOCKET_BSD
-    struct sockaddr_in serveraddr;
-    memset(&serveraddr, 0, sizeof(serveraddr));
-    serveraddr.sin_family = AF_INET;
-#elif OTP_SOCKET_LWIP
-    ip_addr_t ip_addr;
-#endif
-
+    struct sockaddr_storage serveraddr;
+    socklen_t address_len = 0;
     uint16_t port_u16 = 0;
+    term addr_term;
+    int domain = rsrc_obj->domain;
 
-    if (globalcontext_is_term_equal_to_atom_string(global, sockaddr, any_atom)) {
-#if OTP_SOCKET_BSD
-        serveraddr.sin_addr.s_addr = htonl(INADDR_ANY);
-#elif OTP_SOCKET_LWIP
-        ip_addr_set_any(false, &ip_addr);
-#endif
-    } else if (globalcontext_is_term_equal_to_atom_string(global, sockaddr, loopback_atom)) {
-#if OTP_SOCKET_BSD
-        serveraddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-#elif OTP_SOCKET_LWIP
-        ip_addr_set_loopback(false, &ip_addr);
-#endif
+    if (globalcontext_is_term_equal_to_atom_string(global, sockaddr, any_atom)
+        || globalcontext_is_term_equal_to_atom_string(global, sockaddr, loopback_atom)) {
+        addr_term = sockaddr;
     } else if (term_is_map(sockaddr)) {
         term port = interop_kv_get_value_default(sockaddr, port_atom, term_from_int(0), global);
         port_u16 = term_to_int(port);
-        term addr = interop_kv_get_value(sockaddr, addr_atom, global);
-        if (globalcontext_is_term_equal_to_atom_string(global, addr, any_atom)) {
-#if OTP_SOCKET_BSD
-            serveraddr.sin_addr.s_addr = htonl(INADDR_ANY);
-#elif OTP_SOCKET_LWIP
-            ip_addr_set_any(false, &ip_addr);
-#endif
-        } else if (globalcontext_is_term_equal_to_atom_string(global, addr, loopback_atom)) {
-#if OTP_SOCKET_BSD
-            serveraddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-#elif OTP_SOCKET_LWIP
-            ip_addr_set_loopback(false, &ip_addr);
-#endif
-        } else {
-#if OTP_SOCKET_BSD
-            serveraddr.sin_addr.s_addr = htonl(inet_addr4_to_uint32(addr));
-#elif OTP_SOCKET_LWIP
-            ip_addr_set_ip4_u32(&ip_addr, htonl(inet_addr4_to_uint32(addr)));
-#endif
+        addr_term = interop_kv_get_value(sockaddr, addr_atom, global);
+        if (term_is_invalid_term(addr_term)) {
+            SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+            RAISE_ERROR(BADARG_ATOM);
         }
+        /* Optional family in the map may override when any/loopback is used. */
+        static const char *const family_atom = ATOM_STR("\x6", "family");
+        term family = interop_kv_get_value(sockaddr, family_atom, global);
+        if (!term_is_invalid_term(family)) {
+            enum inet_domain fam = inet_atom_to_domain(family, global);
+            if (fam == Inet6Domain) {
+                domain = PF_INET6;
+            } else if (fam == InetDomain) {
+                domain = PF_INET;
+            }
+        }
+    } else {
+        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+        RAISE_ERROR(BADARG_ATOM);
     }
 
-#if OTP_SOCKET_BSD
-    serveraddr.sin_port = htons(port_u16);
-    socklen_t address_len = sizeof(serveraddr);
+    if (!otp_socket_term_to_sockaddr(global, addr_term, port_u16, domain, &serveraddr, &address_len)) {
+        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+        RAISE_ERROR(BADARG_ATOM);
+    }
+
     int res = bind(rsrc_obj->fd, (struct sockaddr *) &serveraddr, address_len);
     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
     if (UNLIKELY(res != 0)) {
@@ -1718,6 +1862,26 @@ static term nif_socket_bind(Context *ctx, int argc, term argv[])
         return OK_ATOM;
     }
 #elif OTP_SOCKET_LWIP
+    ip_addr_t ip_addr;
+    uint16_t port_u16 = 0;
+
+    if (globalcontext_is_term_equal_to_atom_string(global, sockaddr, any_atom)) {
+        ip_addr_set_any(false, &ip_addr);
+    } else if (globalcontext_is_term_equal_to_atom_string(global, sockaddr, loopback_atom)) {
+        ip_addr_set_loopback(false, &ip_addr);
+    } else if (term_is_map(sockaddr)) {
+        term port = interop_kv_get_value_default(sockaddr, port_atom, term_from_int(0), global);
+        port_u16 = term_to_int(port);
+        term addr = interop_kv_get_value(sockaddr, addr_atom, global);
+        if (globalcontext_is_term_equal_to_atom_string(global, addr, any_atom)) {
+            ip_addr_set_any(false, &ip_addr);
+        } else if (globalcontext_is_term_equal_to_atom_string(global, addr, loopback_atom)) {
+            ip_addr_set_loopback(false, &ip_addr);
+        } else {
+            ip_addr_set_ip4_u32(&ip_addr, htonl(inet_addr4_to_uint32(addr)));
+        }
+    }
+
     err_t res;
     if (rsrc_obj->socket_state & SocketStateTCP) {
         res = tcp_bind(rsrc_obj->tcp_pcb, &ip_addr, port_u16);
@@ -1867,9 +2031,10 @@ static term nif_socket_accept(Context *ctx, int argc, term argv[])
 #endif
 
 #if OTP_SOCKET_BSD
-    struct sockaddr_in clientaddr;
+    struct sockaddr_storage clientaddr;
     socklen_t clientlen = sizeof(clientaddr);
-    if (UNLIKELY(fcntl(rsrc_obj->fd, F_SETFL, O_NONBLOCK) != 0)) {
+    int listen_domain = rsrc_obj->domain;
+    if (UNLIKELY(otp_socket_os_set_nonblock(rsrc_obj->fd) != 0)) {
         AVM_LOGE(TAG, "Unable to configure fd=%d to be non blocking.", rsrc_obj->fd);
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
         return make_errno_tuple(ctx);
@@ -1877,20 +2042,30 @@ static term nif_socket_accept(Context *ctx, int argc, term argv[])
     int fd = accept(rsrc_obj->fd, (struct sockaddr *) &clientaddr, &clientlen);
     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
     if (UNLIKELY(fd == -1 || fd == CLOSED_FD)) {
-        int err = errno;
-        if (err != EAGAIN) {
+        int err = otp_socket_os_errno();
+        if (!otp_socket_os_is_would_block(err)) {
             AVM_LOGI(TAG, "Unable to accept on socket %i.  errno=%i", rsrc_obj->fd, (int) err);
         }
         term reason = (err == ECONNABORTED) ? CLOSED_ATOM : posix_errno_to_term(err, global);
         return make_error_tuple(reason, ctx);
     } else {
-        if (UNLIKELY(fcntl(fd, F_SETFL, O_NONBLOCK) != 0)) {
+        if (UNLIKELY(otp_socket_os_set_nonblock(fd) != 0)) {
             AVM_LOGE(TAG, "Unable to configure fd=%d to be non blocking.", fd);
-            close(fd);
+            otp_socket_os_close(fd);
             return make_errno_tuple(ctx);
         }
+#if defined(_WIN32)
+        /* Listening sockets may be created with SO_LINGER{on,0}; on Windows
+         * that can be inherited and turns close() into RST, dropping unsent
+         * data (breaks accept/send/recv tests). Clear linger on accept. */
+        {
+            struct linger sl = { .l_onoff = 0, .l_linger = 0 };
+            (void) setsockopt(fd, SOL_SOCKET, SO_LINGER, (const void *) &sl, sizeof(sl));
+        }
+#endif
         struct SocketResource *conn_rsrc_obj = enif_alloc_resource(socket_resource_type, sizeof(struct SocketResource));
         conn_rsrc_obj->fd = fd;
+        conn_rsrc_obj->domain = listen_domain;
         conn_rsrc_obj->selecting_process_id = INVALID_PROCESS_ID;
         conn_rsrc_obj->buf_size = DEFAULT_BUFFER_SIZE;
 #ifndef AVM_NO_SMP
@@ -1999,7 +2174,7 @@ static ssize_t do_socket_recv(struct SocketResource *rsrc_obj, uint8_t *buf, siz
     //
     // receive data on the socket
     //
-    struct sockaddr_in addr;
+    struct sockaddr_storage addr;
     socklen_t addrlen = sizeof(addr);
     ssize_t res;
     if (from) {
@@ -2008,12 +2183,13 @@ static ssize_t do_socket_recv(struct SocketResource *rsrc_obj, uint8_t *buf, siz
 
         res = recvfrom(rsrc_obj->fd, buf, len, flags, (struct sockaddr *) &addr, &addrlen);
 
-        term address = inet_make_addr4(ntohl(addr.sin_addr.s_addr), heap);
-        term port_number = term_from_int(ntohs(addr.sin_port));
+        term address = otp_socket_sockaddr_to_addr_term(&addr, addrlen, heap);
+        term port_number = term_from_int(otp_socket_sockaddr_port(&addr, addrlen));
+        term family = otp_socket_sockaddr_family_atom(&addr, global);
 
         term map = term_alloc_map(3, heap);
         term_set_map_assoc(map, 0, ADDR_ATOM, address);
-        term_set_map_assoc(map, 1, FAMILY_ATOM, INET_ATOM);
+        term_set_map_assoc(map, 1, FAMILY_ATOM, family);
         term_set_map_assoc(map, 2, PORT_ATOM, port_number);
         *from = map;
     } else {
@@ -2023,9 +2199,21 @@ static ssize_t do_socket_recv(struct SocketResource *rsrc_obj, uint8_t *buf, siz
         return SocketClosed;
     }
     if (res < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        int sock_err = otp_socket_os_errno();
+        if (otp_socket_os_is_would_block(sock_err)) {
             return SocketWouldBlock;
         }
+#ifdef EMSGSIZE
+        /* Winsock: UDP/datagram larger than buffer fills buf and returns
+         * WSAEMSGSIZE; excess is discarded. Treat as truncated success so
+         * otp rcvbuf semantics match Unix. */
+        if (sock_err == EMSGSIZE) {
+            if (from) {
+                /* addr was filled by recvfrom before the error. */
+            }
+            return (ssize_t) len;
+        }
+#endif
         return SocketOtherError;
     }
     return res;
@@ -2131,13 +2319,18 @@ static term nif_socket_recv_with_peek(Context *ctx, term resource_term, struct S
     ssize_t res = recvfrom(rsrc_obj->fd, NULL, rsrc_obj->buf_size, MSG_PEEK | flags, NULL, NULL);
     TRACE("%li bytes available.\n", (long int) res);
     if (res < 0) {
-        if (errno == EAGAIN) {
+        int peek_err = otp_socket_os_errno();
+        if (otp_socket_os_is_would_block(peek_err)) {
             return make_error_tuple(TIMEOUT_ATOM, ctx);
-        } else if (errno == ECONNRESET) {
+        } else if (peek_err == ECONNRESET
+#ifdef ECONNABORTED
+            || peek_err == ECONNABORTED
+#endif
+        ) {
             TRACE("Peer closed connection.\n");
             return make_error_tuple(CLOSED_ATOM, ctx);
         }
-        AVM_LOGI(TAG, "Unable to receive data on fd %i.  errno=%i", rsrc_obj->fd, errno);
+        AVM_LOGI(TAG, "Unable to receive data on fd %i.  errno=%i", rsrc_obj->fd, peek_err);
         return make_errno_tuple(ctx);
     } else if (res == 0) {
         TRACE("Peer closed socket %i.\n", rsrc_obj->fd);
@@ -2148,9 +2341,9 @@ static term nif_socket_recv_with_peek(Context *ctx, term resource_term, struct S
         ssize_t buffer_size = MIN(len == 0 ? (ssize_t) rsrc_obj->buf_size : (ssize_t) len, res);
 
         // {ok, Data :: binary()}
-        // {ok, {Source :: #{addr => Address :: {0..255, 0..255, 0..255, 0..255}, family => inet, port => Port :: non_neg_integer()}, Data :: binary()}}
+        // {ok, {Source :: #{addr => Address, family => inet|inet6, port => Port}, Data :: binary()}}
         size_t ensure_packet_avail = term_binary_data_size_in_terms(buffer_size) + BINARY_HEADER_SIZE;
-        size_t requested_size = TUPLE_SIZE(2) + ensure_packet_avail + (is_recvfrom ? (TUPLE_SIZE(2) + INET_ADDR4_TUPLE_SIZE + TERM_MAP_SIZE(3)) : 0);
+        size_t requested_size = TUPLE_SIZE(2) + ensure_packet_avail + (is_recvfrom ? (TUPLE_SIZE(2) + INET_ADDR6_TUPLE_SIZE + TERM_MAP_SIZE(3)) : 0);
 
         // Because resource is locked, we must ensure it's not garbage collected
         if (UNLIKELY(memory_ensure_free_with_roots(ctx, requested_size, 1, &resource_term, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
@@ -2168,7 +2361,7 @@ static term nif_socket_recv_with_peek(Context *ctx, term resource_term, struct S
         res = socket_recv(rsrc_obj, buffer, buffer_size, flags, is_recvfrom ? &map : NULL, &ctx->heap);
 
         if (UNLIKELY(res < 0)) {
-            AVM_LOGI(TAG, "Unable to receive data on fd %i.  errno=%i", rsrc_obj->fd, errno);
+            AVM_LOGI(TAG, "Unable to receive data on fd %i.  errno=%i", rsrc_obj->fd, otp_socket_os_errno());
             return make_errno_tuple(ctx);
         }
 
@@ -2205,7 +2398,7 @@ static term nif_socket_recv_without_peek(Context *ctx, term resource_term, struc
         roots[1] = term_invalid_term();
         if (is_recvfrom) {
             // Because resource is locked, we must ensure it's not garbage collected
-            if (UNLIKELY(memory_ensure_free_with_roots(ctx, INET_ADDR4_TUPLE_SIZE + TERM_MAP_SIZE(3), 1, roots, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+            if (UNLIKELY(memory_ensure_free_with_roots(ctx, INET_ADDR6_TUPLE_SIZE + TERM_MAP_SIZE(3), 1, roots, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
                 free(buffer);
                 AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
                 RAISE_ERROR(OUT_OF_MEMORY_ATOM);
@@ -2215,15 +2408,20 @@ static term nif_socket_recv_without_peek(Context *ctx, term resource_term, struc
         ssize_t res = socket_recv(rsrc_obj, buffer, buffer_size, 0, is_recvfrom ? &roots[1] : NULL, &ctx->heap);
 
         if (res < 0) {
-            int err = errno;
+            int err = otp_socket_os_errno();
             free(buffer);
-            if (err == ECONNRESET) {
+            if (err == ECONNRESET
+#ifdef ECONNABORTED
+                || err == ECONNABORTED
+#endif
+            ) {
                 TRACE("Peer closed connection.\n");
                 return make_error_tuple(CLOSED_ATOM, ctx);
-            } else if (err == EAGAIN) {
+            } else if (otp_socket_os_is_would_block(err)) {
+                /* OTP socket API: zero-timeout / nonblocking empty recv -> timeout */
                 return make_error_tuple(TIMEOUT_ATOM, ctx);
             } else {
-                TRACE("Unable to read data on socket %i.  errno=%i\n", rsrc_obj->fd, errno);
+                TRACE("Unable to read data on socket %i.  errno=%i\n", rsrc_obj->fd, err);
             }
 
             return make_errno_tuple(ctx);
@@ -2421,29 +2619,40 @@ static ssize_t do_socket_send(struct SocketResource *rsrc_obj, const uint8_t *bu
         struct RefcBinary *rsrc_refc = refc_binary_from_data(rsrc_obj);
         GlobalContext *global = rsrc_refc->resource_type->global;
 
-        struct sockaddr_in destaddr;
-        memset(&destaddr, 0, sizeof(destaddr));
-        destaddr.sin_family = AF_INET;
-
         term port = interop_kv_get_value_default(dest, port_atom, term_from_int(0), global);
-        destaddr.sin_port = htons(term_to_int(port));
         term addr = interop_kv_get_value(dest, addr_atom, global);
-        if (globalcontext_is_term_equal_to_atom_string(global, addr, loopback_atom)) {
-            destaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        } else {
-            destaddr.sin_addr.s_addr = htonl(inet_addr4_to_uint32(addr));
+        avm_int_t port_number = term_to_int(port);
+        if (port_number < 0 || port_number > 65535 || term_is_invalid_term(addr)) {
+            return SocketOtherError;
         }
 
-        sent_data = sendto(rsrc_obj->fd, buf, len, 0, (struct sockaddr *) &destaddr, sizeof(destaddr));
+        struct sockaddr_storage destaddr;
+        socklen_t dest_len = 0;
+        if (!otp_socket_term_to_sockaddr(global, addr, (uint16_t) port_number, rsrc_obj->domain,
+                &destaddr, &dest_len)) {
+            return SocketOtherError;
+        }
 
+        sent_data = sendto(rsrc_obj->fd, buf, len, 0, (struct sockaddr *) &destaddr, dest_len);
+        if (sent_data == -1) {
+            otp_socket_os_capture_error();
+        }
     } else {
         sent_data = send(rsrc_obj->fd, buf, len, 0);
+        if (sent_data == -1) {
+            otp_socket_os_capture_error();
+        }
     }
     if (sent_data < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        int sock_err = otp_socket_os_errno();
+        if (otp_socket_os_is_would_block(sock_err)) {
             return SocketWouldBlock;
         }
-        if (errno == EBADF || errno == ECONNRESET) {
+        if (sock_err == EBADF || sock_err == ECONNRESET
+#ifdef ECONNABORTED
+            || sock_err == ECONNABORTED
+#endif
+        ) {
             return SocketClosed;
         }
         return SocketOtherError;
@@ -2738,23 +2947,17 @@ static term nif_socket_connect(Context *ctx, int argc, term argv[])
 #endif
 
 #if OTP_SOCKET_BSD
-    struct sockaddr_in address;
-    memset(&address, 0, sizeof(struct sockaddr_in));
-    address.sin_family = AF_INET;
-
-    address.sin_port = htons(port_number);
-
-    if (globalcontext_is_term_equal_to_atom_string(global, addr, loopback_atom)) {
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    } else {
-        // TODO more validation on addr tuple
-        address.sin_addr.s_addr = htonl(inet_addr4_to_uint32(addr));
+    struct sockaddr_storage address;
+    socklen_t addr_len = 0;
+    if (!otp_socket_term_to_sockaddr(global, addr, (uint16_t) port_number, rsrc_obj->domain,
+            &address, &addr_len)) {
+        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+        RAISE_ERROR(BADARG_ATOM);
     }
 
-    socklen_t addr_len = sizeof(struct sockaddr_in);
     int res = connect(rsrc_obj->fd, (const struct sockaddr *) &address, addr_len);
     if (res == -1) {
-        if (errno == EINPROGRESS) {
+        if (otp_socket_os_errno() == EINPROGRESS) {
 
             // TODO make connect non-blocking
             SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
@@ -2762,11 +2965,11 @@ static term nif_socket_connect(Context *ctx, int argc, term argv[])
 
         } else {
             SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-            AVM_LOGE(TAG, "Unable to connect: res=%i errno=%i", res, errno);
+            AVM_LOGE(TAG, "Unable to connect: res=%i errno=%i", res, otp_socket_os_errno());
             return make_error_tuple(CLOSED_ATOM, ctx);
         }
     } else if (res == 0) {
-        if (UNLIKELY(fcntl(rsrc_obj->fd, F_SETFL, O_NONBLOCK) != 0)) {
+        if (UNLIKELY(otp_socket_os_set_nonblock(rsrc_obj->fd) != 0)) {
             AVM_LOGE(TAG, "Unable to configure fd=%d to be non blocking.", rsrc_obj->fd);
             SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
             return make_errno_tuple(ctx);
@@ -2864,7 +3067,7 @@ static term nif_socket_shutdown(Context *ctx, int argc, term argv[])
 #if OTP_SOCKET_BSD
     int res = shutdown(rsrc_obj->fd, how);
     if (res < 0) {
-        AVM_LOGE(TAG, "Unable to shut down socket: res=%i errno=%i", res, errno);
+        AVM_LOGE(TAG, "Unable to shut down socket: res=%i errno=%i", res, otp_socket_os_errno());
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
         return make_errno_tuple(ctx);
     }

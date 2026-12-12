@@ -95,10 +95,11 @@ typedef uint64_t avm_uint64_t;
 #define AVM_INT_FMT "%i"
 #elif AVM_INT_MAX == LONG_MAX
 #define AVM_INT_FMT "%li"
-#elif AVM_INT_MAX == LLONG_INT_MAX
+#elif AVM_INT_MAX == LLONG_MAX
+/* Windows/MSVC: long is 32-bit; intptr_t/int64_t match long long. */
 #define AVM_INT_FMT "%lli"
 #else
-#error "cannot define AVM_INT_MAX: invalid build env."
+#error "cannot define AVM_INT_FMT: invalid build env."
 #endif
 
 #if INT64_MAX == INT_MAX

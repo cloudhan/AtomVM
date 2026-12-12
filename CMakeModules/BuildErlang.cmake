@@ -18,6 +18,11 @@
 # SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
 #
 
+# Path to packbeam launcher (escript or .cmd on Windows). Set by tools/packbeam.
+if(NOT DEFINED AVM_PACKBEAM OR AVM_PACKBEAM STREQUAL "")
+    set(AVM_PACKBEAM ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam)
+endif()
+
 macro(pack_archive avm_name)
 
     set(multiValueArgs ERLC_FLAGS MODULES PRECOMPILED_MODULES DEPENDS_ON)
@@ -34,8 +39,8 @@ macro(pack_archive avm_name)
     foreach(module_name IN LISTS ${PACK_ARCHIVE_MODULES} PACK_ARCHIVE_MODULES PACK_ARCHIVE_UNPARSED_ARGUMENTS)
         add_custom_command(
             OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/beams/${module_name}.beam
-            COMMAND mkdir -p ${CMAKE_CURRENT_BINARY_DIR}/beams
-                && erlc +debug_info ${PACK_ARCHIVE_ERLC_FLAGS}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/beams
+            COMMAND erlc +debug_info ${PACK_ARCHIVE_ERLC_FLAGS}
                     -o ${CMAKE_CURRENT_BINARY_DIR}/beams
                     -I ${CMAKE_SOURCE_DIR}/libs/include
                     -I ${CMAKE_SOURCE_DIR}/libs
@@ -58,7 +63,7 @@ macro(pack_archive avm_name)
     add_custom_command(
         OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${avm_name}.avm
         DEPENDS ${pack_archive_${avm_name}_beams} PackBEAM
-        COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create --lib ${INCLUDE_LINES} ${avm_name}.avm ${pack_archive_${avm_name}_beams}
+        COMMAND ${AVM_PACKBEAM} create --lib ${INCLUDE_LINES} ${avm_name}.avm ${pack_archive_${avm_name}_beams}
         COMMENT "Packing archive ${avm_name}.avm"
         VERBATIM
     )
@@ -144,8 +149,8 @@ macro(pack_precompiled_archive avm_name)
             foreach(module_name IN LISTS _precompile_module_list)
                 add_custom_command(
                     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/beams/${jit_target_arch_variant}/${module_name}.beam
-                    COMMAND mkdir -p ${CMAKE_CURRENT_BINARY_DIR}/beams/${jit_target_arch_variant}/
-                        && erl -pa ${CMAKE_BINARY_DIR}/libs/jit/src/beams/ -noshell -s jit_precompile -s init stop -- ${jit_target_arch_variant} ${CMAKE_CURRENT_BINARY_DIR}/beams/${jit_target_arch_variant}/ ${jit_precompile_dwarf_flag} ${CMAKE_CURRENT_BINARY_DIR}/beams/${module_name}.beam
+                    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/beams/${jit_target_arch_variant}/
+            COMMAND erl -pa ${CMAKE_BINARY_DIR}/libs/jit/src/beams/ -noshell -s jit_precompile -s init stop -- ${jit_target_arch_variant} ${CMAKE_CURRENT_BINARY_DIR}/beams/${jit_target_arch_variant}/ ${jit_precompile_dwarf_flag} ${CMAKE_CURRENT_BINARY_DIR}/beams/${module_name}.beam
                     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/beams/${module_name}.beam ${jit_compiler_modules} ${jit_deps}
                     COMMENT "Compiling ${module_name}.beam to ${jit_target_arch_variant}"
                     VERBATIM
@@ -162,7 +167,7 @@ macro(pack_precompiled_archive avm_name)
             add_custom_command(
                 OUTPUT ${avm_name}-${jit_target_arch_variant}.avm
                 DEPENDS ${pack_precompile_archive_${avm_name}_beams} PackBEAM
-                COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create --lib ${INCLUDE_LINES} ${avm_name}-${jit_target_arch_variant}.avm ${pack_precompile_archive_${avm_name}_beams}
+                COMMAND ${AVM_PACKBEAM} create --lib ${INCLUDE_LINES} ${avm_name}-${jit_target_arch_variant}.avm ${pack_precompile_archive_${avm_name}_beams}
                 COMMENT "Packing archive ${avm_name}-${jit_target_arch_variant}.avm"
                 VERBATIM
             )
@@ -229,7 +234,7 @@ macro(pack_lib avm_name)
     add_custom_command(
         OUTPUT ${avm_name}.avm
         DEPENDS ${pack_lib_${avm_name}_archive_targets} ${pack_lib_${avm_name}_emu_archives} ${pack_lib_${avm_name}_archives} PackBEAM
-        COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create --lib ${INCLUDE_LINES} ${avm_name}.avm ${pack_lib_${avm_name}_emu_archives} ${pack_lib_${avm_name}_archives}
+        COMMAND ${AVM_PACKBEAM} create --lib ${INCLUDE_LINES} ${avm_name}.avm ${pack_lib_${avm_name}_emu_archives} ${pack_lib_${avm_name}_archives}
         COMMENT "Packing lib ${avm_name}.avm"
         VERBATIM
     )
@@ -248,7 +253,7 @@ macro(pack_lib avm_name)
             add_custom_command(
                 OUTPUT ${avm_name}-${jit_target_arch_variant}.avm
                 DEPENDS ${pack_lib_${avm_name}_archive_targets} ${pack_lib_${avm_name}_jit_archives_${jit_target_arch_variant}} ${pack_lib_${avm_name}_archives} PackBEAM
-                COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create --lib ${INCLUDE_LINES} ${avm_name}-${jit_target_arch_variant}.avm ${pack_lib_${avm_name}_jit_archives_${jit_target_arch_variant}} ${pack_lib_${avm_name}_archives}
+                COMMAND ${AVM_PACKBEAM} create --lib ${INCLUDE_LINES} ${avm_name}-${jit_target_arch_variant}.avm ${pack_lib_${avm_name}_jit_archives_${jit_target_arch_variant}} ${pack_lib_${avm_name}_archives}
                 COMMENT "Packing lib ${avm_name}-${jit_target_arch_variant}.avm"
                 VERBATIM
             )
@@ -411,7 +416,7 @@ macro(pack_runnable avm_name main)
     add_custom_command(
         OUTPUT ${avm_name}.avm
         DEPENDS ${avm_name}_main ${main}.beam ${pack_runnable_${avm_name}_archives} ${pack_runnable_${avm_name}_archive_targets} PackBEAM
-        COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create ${PACKBEAM_PRUNE_ARGS} -s ${main} ${INCLUDE_LINES} ${avm_name}.avm ${main}.beam ${pack_runnable_${avm_name}_archives}
+        COMMAND ${AVM_PACKBEAM} create ${PACKBEAM_PRUNE_ARGS} -s ${main} ${INCLUDE_LINES} ${avm_name}.avm ${main}.beam ${pack_runnable_${avm_name}_archives}
         COMMENT "Packing runnable ${avm_name}.avm"
         VERBATIM
     )
@@ -449,8 +454,8 @@ macro(pack_runnable avm_name main)
 
             add_custom_command(
                 OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${jit_target_arch_variant}/${main}.beam
-                COMMAND mkdir -p ${CMAKE_CURRENT_BINARY_DIR}/${jit_target_arch_variant}/
-                    && erl -pa ${CMAKE_BINARY_DIR}/libs/jit/src/beams/ -noshell -s jit_precompile -s init stop
+                COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/${jit_target_arch_variant}/
+            COMMAND erl -pa ${CMAKE_BINARY_DIR}/libs/jit/src/beams/ -noshell -s jit_precompile -s init stop
                         -- ${jit_target_arch_variant} ${CMAKE_CURRENT_BINARY_DIR}/${jit_target_arch_variant}/ ${jit_precompile_dwarf_flag}
                         ${CMAKE_CURRENT_BINARY_DIR}/${main}.beam
                 DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${main}.beam ${jit_compiler_modules} jit
@@ -486,7 +491,7 @@ macro(pack_runnable avm_name main)
                     ${pack_runnable_${avm_name}_jit_archives_${jit_target_arch_variant}}
                     ${pack_runnable_${avm_name}_jit_archive_targets_${jit_target_arch_variant}}
                     PackBEAM
-                COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create ${PACKBEAM_PRUNE_ARGS} -s ${main} ${INCLUDE_LINES}
+                COMMAND ${AVM_PACKBEAM} create ${PACKBEAM_PRUNE_ARGS} -s ${main} ${INCLUDE_LINES}
                     ${avm_name}-${jit_target_arch_variant}.avm
                     ${CMAKE_CURRENT_BINARY_DIR}/${jit_target_arch_variant}/${main}.beam
                     ${pack_runnable_${avm_name}_jit_archives_${jit_target_arch_variant}}
@@ -539,7 +544,7 @@ macro(pack_test test_avm_name)
     add_custom_command(
         OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${test_avm_name}.avm
         DEPENDS ${pack_test_${test_avm_name}_archive_targets} ${pack_test_${test_avm_name}_archives} PackBEAM tests.beam
-        COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create ${INCLUDE_LINES} ${CMAKE_CURRENT_BINARY_DIR}/${test_avm_name}.avm ${CMAKE_CURRENT_BINARY_DIR}/tests.beam ${pack_test_${test_avm_name}_archives}
+        COMMAND ${AVM_PACKBEAM} create ${INCLUDE_LINES} ${CMAKE_CURRENT_BINARY_DIR}/${test_avm_name}.avm ${CMAKE_CURRENT_BINARY_DIR}/tests.beam ${pack_test_${test_avm_name}_archives}
         COMMENT "Packing runnable ${test_avm_name}.avm"
         VERBATIM
     )
@@ -579,7 +584,7 @@ macro(pack_eunit test_avm_name)
     add_custom_command(
         OUTPUT ${test_avm_name}.avm
         DEPENDS ${pack_eunit_${test_avm_name}_archive_targets} ${pack_eunit_${test_avm_name}_archives} PackBEAM ${CMAKE_BINARY_DIR}/libs/etest/src/beams/eunit.beam
-        COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create ${INCLUDE_LINES} ${CMAKE_CURRENT_BINARY_DIR}/${test_avm_name}.avm ${CMAKE_BINARY_DIR}/libs/etest/src/beams/eunit.beam ${pack_eunit_${test_avm_name}_archives}
+        COMMAND ${AVM_PACKBEAM} create ${INCLUDE_LINES} ${CMAKE_CURRENT_BINARY_DIR}/${test_avm_name}.avm ${CMAKE_BINARY_DIR}/libs/etest/src/beams/eunit.beam ${pack_eunit_${test_avm_name}_archives}
         COMMENT "Packing runnable ${test_avm_name}.avm"
         VERBATIM
     )
@@ -627,7 +632,7 @@ macro(pack_uf2 avm_name main)
     add_custom_command(
         OUTPUT ${avm_name}.avm
         DEPENDS ${avm_name}_main ${main}.beam ${pack_uf2_${avm_name}_archives} ${pack_uf2_${avm_name}_archive_targets} PackBEAM
-        COMMAND ${CMAKE_BINARY_DIR}/tools/packbeam/packbeam create ${INCLUDE_LINES} ${PACKBEAM_PRUNE_ARGS} -s ${main} ${avm_name}.avm ${main}.beam ${pack_uf2_${avm_name}_archives}
+        COMMAND ${AVM_PACKBEAM} create ${INCLUDE_LINES} ${PACKBEAM_PRUNE_ARGS} -s ${main} ${avm_name}.avm ${main}.beam ${pack_uf2_${avm_name}_archives}
         COMMENT "Packing runnable ${avm_name}.avm"
         VERBATIM
     )

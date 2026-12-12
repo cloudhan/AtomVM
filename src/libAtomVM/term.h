@@ -347,7 +347,16 @@ term term_alloc_sub_binary(term binary, size_t offset, size_t len, Heap *heap);
  */
 static inline term *term_to_term_ptr(term t)
 {
-    return (term *) (t & ~0x3UL);
+    /*
+     * Clear primary tag bits using a pointer-width mask.
+     *
+     * Prefer ~(uintptr_t) over ~0x3UL: on LLP64 (Windows 64-bit) unsigned long
+     * is 32-bit, so ~0x3UL zero-extends and strips the high half of pointers.
+     * On existing LP64 Unix hosts, long and uintptr_t are both 64-bit, so the
+     * mask value is identical and behavior is unchanged. On 32-bit hosts both
+     * are 32-bit as well.
+     */
+    return (term *) (t & ~(uintptr_t) 0x3);
 }
 
 /**
@@ -359,7 +368,7 @@ static inline term *term_to_term_ptr(term t)
  */
 static inline const term *term_to_const_term_ptr(term t)
 {
-    return (const term *) (t & ~0x3UL);
+    return (const term *) (t & ~(uintptr_t) 0x3);
 }
 
 /**
@@ -1134,7 +1143,7 @@ static inline term term_from_int28(int32_t value)
  * @param value the value that will be converted to a term.
  * @return a term that encapsulates the integer value.
  */
-static inline term term_from_int32(int32_t value) __attribute__((deprecated("term_from_int32 is unsafe and will be removed")));
+AVM_DEPRECATED("term_from_int32 is unsafe and will be removed")
 static inline term term_from_int32(int32_t value)
 {
 #if TERM_BITS == 32
@@ -1156,7 +1165,7 @@ static inline term term_from_int32(int32_t value)
 #endif
 }
 
-static inline term term_from_int64(int64_t value) __attribute__((deprecated("term_from_int64 is unsafe and will be removed")));
+AVM_DEPRECATED("term_from_int64 is unsafe and will be removed")
 static inline term term_from_int64(int64_t value)
 {
 #if TERM_BITS == 32
@@ -2518,7 +2527,7 @@ static inline term term_from_string(const uint8_t *data, uint16_t size, Heap *he
  */
 static inline term *term_get_list_ptr(term t)
 {
-    return (term *) (t & ~0x1);
+    return (term *) (t & ~(uintptr_t) 0x1);
 }
 
 /**

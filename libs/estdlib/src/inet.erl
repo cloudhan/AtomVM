@@ -22,6 +22,7 @@
 
 -export([port/1, close/1, sockname/1, peername/1, getaddr/2]).
 -export([ntoa/1, parse_address/1, parse_ipv4_address/1, parse_ipv4strict_address/1]).
+-export([parse_ipv6_address/1, parse_ipv6strict_address/1]).
 
 -include("inet-priv.hrl").
 
@@ -29,12 +30,14 @@
 -type socket_impl() :: any().
 -type socket() :: {moniker(), socket_impl(), module()}.
 -type port_number() :: 0..65535.
--type ip_address() :: ip4_address().
+-type ip_address() :: ip4_address() | ip6_address().
 -type ip4_address() :: {0..255, 0..255, 0..255, 0..255}.
+-type ip6_address() ::
+    {0..65535, 0..65535, 0..65535, 0..65535, 0..65535, 0..65535, 0..65535, 0..65535}.
 -type hostname() :: atom() | string().
--type address_family() :: inet.
+-type address_family() :: inet | inet6.
 
--export_type([socket/0, port_number/0, ip_address/0, ip4_address/0, hostname/0]).
+-export_type([socket/0, port_number/0, ip_address/0, ip4_address/0, ip6_address/0, hostname/0, address_family/0]).
 
 %%-----------------------------------------------------------------------------
 %% @param   Socket the socket from which to obtain the port number
@@ -97,16 +100,35 @@ peername({?GEN_TCP_MONIKER, Socket, Module}) ->
 %%-----------------------------------------------------------------------------
 -spec getaddr(Name :: ip_address() | hostname(), Family :: address_family()) ->
     {ok, ip_address()} | {error, Reason :: term()}.
-getaddr({A, B, C, D} = Name, _Family) when
+getaddr({A, B, C, D} = Name, Family) when
     is_integer(A) andalso A >= 0 andalso A < 256 andalso
         is_integer(B) andalso B >= 0 andalso B < 256 andalso
         is_integer(C) andalso C >= 0 andalso C < 256 andalso
         is_integer(D) andalso D >= 0 andalso D < 256
 ->
-    {ok, Name};
+    case Family of
+        inet -> {ok, Name};
+        inet6 -> {error, einval};
+        _ -> {error, einval}
+    end;
+getaddr({A, B, C, D, E, F, G, H} = Name, Family) when
+    is_integer(A) andalso A >= 0 andalso A =< 65535 andalso
+        is_integer(B) andalso B >= 0 andalso B =< 65535 andalso
+        is_integer(C) andalso C >= 0 andalso C =< 65535 andalso
+        is_integer(D) andalso D >= 0 andalso D =< 65535 andalso
+        is_integer(E) andalso E >= 0 andalso E =< 65535 andalso
+        is_integer(F) andalso F >= 0 andalso F =< 65535 andalso
+        is_integer(G) andalso G >= 0 andalso G =< 65535 andalso
+        is_integer(H) andalso H >= 0 andalso H =< 65535
+->
+    case Family of
+        inet6 -> {ok, Name};
+        inet -> {error, einval};
+        _ -> {error, einval}
+    end;
 getaddr(Name, Family) when is_atom(Name) ->
     getaddr(atom_to_list(Name), Family);
-getaddr(Name, Family) when is_list(Name) ->
+getaddr(Name, Family) when is_list(Name), Family =:= inet orelse Family =:= inet6 ->
     try net:getaddrinfo(Name) of
         {ok, Results} ->
             Filtered = [Addr || #{family := F, addr := #{addr := Addr}} <- Results, F =:= Family],
@@ -149,17 +171,14 @@ getaddr(_Name, _Family) ->
     {error, einval}.
 
 %%-----------------------------------------------------------------------------
-%% @param   IpAddress an IPv4 address tuple
+%% @param   IpAddress an IPv4 or IPv6 address tuple
 %% @returns a string representation of the IP address, or `{error, einval}'
-%%          if the argument is not a valid IPv4 address.
-%% @doc     Convert an IPv4 address to a string.
+%%          if the argument is not a valid address.
+%% @doc     Convert an IP address to a string.
 %%
-%%          This function converts an `ip4_address()' tuple to its dotted-decimal
-%%          string representation, for example `{192, 168, 0, 1}' becomes
-%%          `"192.168.0.1"'.
-%%
-%%          <b>Note:</b> Unlike Erlang/OTP, IPv6 addresses are not supported.
-%%          Passing an IPv6 address tuple will return `{error, einval}'.
+%%          IPv4 uses dotted-decimal form. IPv6 uses lowercase hex hextets with
+%%          a single `::' compression of the longest zero run (OTP-compatible
+%%          enough for common addresses).
 %% @end
 %%-----------------------------------------------------------------------------
 -spec ntoa(IpAddress :: ip_address()) -> string() | {error, einval}.
@@ -171,27 +190,32 @@ ntoa({A, B, C, D} = Addr) ->
         false ->
             {error, einval}
     end;
+ntoa({A, B, C, D, E, F, G, H} = Addr) ->
+    case is_ipv6_address(Addr) of
+        true ->
+            ntoa_ipv6([A, B, C, D, E, F, G, H]);
+        false ->
+            {error, einval}
+    end;
 ntoa(_) ->
     {error, einval}.
 
 %%-----------------------------------------------------------------------------
-%% @param   Address a string representation of an IPv4 address
-%% @returns `{ok, IPv4Address}' if the string is a valid strict IPv4 address,
-%%          or `{error, einval}' otherwise.
-%% @doc     Parse an IP address string to an `ip4_address()'.
+%% @param   Address a string representation of an IPv4 or IPv6 address
+%% @returns `{ok, Address}' if the string is valid, or `{error, einval}'.
+%% @doc     Parse an IP address string to an `ip_address()'.
 %%
-%%          This function is an alias for `parse_ipv4strict_address/1'.
-%%
-%%          <b>Note:</b> Unlike Erlang/OTP, IPv6 addresses are not supported.
-%%          Only strict dotted-decimal IPv4 addresses with exactly four fields
-%%          are accepted.  Short form addresses such as `"127.1"' or
-%%          `"0x7f000001"' are not supported. Leading zeros are not supported
-%%          as well, so `"127.0.0.001"' is not allowed.
+%%          Tries strict IPv4 first, then IPv6 (with `::' compression).
 %% @end
 %%-----------------------------------------------------------------------------
--spec parse_address(Address :: string()) -> {ok, ip4_address()} | {error, einval}.
+-spec parse_address(Address :: string()) -> {ok, ip_address()} | {error, einval}.
 parse_address(AddrString) ->
-    parse_ipv4_address(AddrString).
+    case parse_ipv4strict_address(AddrString) of
+        {ok, _} = Ok ->
+            Ok;
+        {error, einval} ->
+            parse_ipv6strict_address(AddrString)
+    end.
 
 %%-----------------------------------------------------------------------------
 %% @param   Address a string representation of an IPv4 address
@@ -265,3 +289,156 @@ is_ipv4_address({A, B, C, D}) when
     true;
 is_ipv4_address(_) ->
     false.
+
+%%-----------------------------------------------------------------------------
+%% @param   Address a string representation of an IPv6 address
+%% @returns `{ok, IPv6Address}' or `{error, einval}'.
+%% @doc     Parse an IPv6 address string (alias of parse_ipv6strict_address/1).
+%% @end
+%%-----------------------------------------------------------------------------
+-spec parse_ipv6_address(Address :: string()) -> {ok, ip6_address()} | {error, einval}.
+parse_ipv6_address(AddrString) ->
+    parse_ipv6strict_address(AddrString).
+
+%%-----------------------------------------------------------------------------
+%% @param   Address a string representation of an IPv6 address
+%% @returns `{ok, IPv6Address}' or `{error, einval}'.
+%% @doc     Parse a strict IPv6 address (hex hextets, optional single `::').
+%% @end
+%%-----------------------------------------------------------------------------
+-spec parse_ipv6strict_address(Address :: string()) -> {ok, ip6_address()} | {error, einval}.
+parse_ipv6strict_address(AddrString) when is_list(AddrString) ->
+    case string:find(AddrString, ".") of
+        nomatch ->
+            try
+                {ok, list_to_ipv6(AddrString)}
+            catch
+                error:_ -> {error, einval}
+            end;
+        _ ->
+            %% Dotted (IPv4-mapped) forms not supported in this subset.
+            {error, einval}
+    end;
+parse_ipv6strict_address(_) ->
+    {error, einval}.
+
+is_ipv6_address({A, B, C, D, E, F, G, H}) when
+    is_integer(A) andalso A >= 0 andalso A =< 65535 andalso
+        is_integer(B) andalso B >= 0 andalso B =< 65535 andalso
+        is_integer(C) andalso C >= 0 andalso C =< 65535 andalso
+        is_integer(D) andalso D >= 0 andalso D =< 65535 andalso
+        is_integer(E) andalso E >= 0 andalso E =< 65535 andalso
+        is_integer(F) andalso F >= 0 andalso F =< 65535 andalso
+        is_integer(G) andalso G >= 0 andalso G =< 65535 andalso
+        is_integer(H) andalso H >= 0 andalso H =< 65535
+->
+    true;
+is_ipv6_address(_) ->
+    false.
+
+%% @private
+ntoa_ipv6(Hextets) ->
+    {Start, Len} = longest_zero_run(Hextets),
+    case Len >= 2 of
+        true ->
+            Before =
+                case Start of
+                    1 -> [];
+                    _ -> lists:sublist(Hextets, Start - 1)
+                end,
+            After = lists:nthtail(Start + Len - 1, Hextets),
+            join_hextets(Before) ++ "::" ++ join_hextets(After);
+        false ->
+            join_hextets(Hextets)
+    end.
+
+%% @private Start is 1-based index of run; Len is length. {0,0} if none.
+longest_zero_run(Hextets) ->
+    longest_zero_run(Hextets, 1, 0, 0, 0, 0).
+
+longest_zero_run([], _Idx, CurStart, CurLen, BestStart, BestLen) ->
+    case CurLen > BestLen of
+        true -> {CurStart, CurLen};
+        false -> {BestStart, BestLen}
+    end;
+longest_zero_run([0 | T], Idx, 0, 0, BestStart, BestLen) ->
+    longest_zero_run(T, Idx + 1, Idx, 1, BestStart, BestLen);
+longest_zero_run([0 | T], Idx, CurStart, CurLen, BestStart, BestLen) ->
+    longest_zero_run(T, Idx + 1, CurStart, CurLen + 1, BestStart, BestLen);
+longest_zero_run([_ | T], Idx, CurStart, CurLen, BestStart, BestLen) ->
+    {BS, BL} =
+        case CurLen > BestLen of
+            true -> {CurStart, CurLen};
+            false -> {BestStart, BestLen}
+        end,
+    longest_zero_run(T, Idx + 1, 0, 0, BS, BL).
+
+%% @private OTP inet:ntoa uses lowercase hex digits.
+join_hextets([]) ->
+    "";
+join_hextets([H | T]) ->
+    join_hextets_1(T, hextet_to_list(H)).
+
+%% @private
+join_hextets_1([], Acc) ->
+    Acc;
+join_hextets_1([H | T], Acc) ->
+    join_hextets_1(T, Acc ++ [$: | hextet_to_list(H)]).
+
+%% @private
+hextet_to_list(H) ->
+    [tolower_hex(C) || C <- integer_to_list(H, 16)].
+
+%% @private
+tolower_hex(C) when C >= $A, C =< $F ->
+    C + ($a - $A);
+tolower_hex(C) ->
+    C.
+
+%% @private Expand IPv6 textual form to an 8-tuple.
+list_to_ipv6(Str) ->
+    case string:split(Str, "::", all) of
+        [Only] ->
+            Parts = split_hextets(Only),
+            case length(Parts) of
+                8 -> list_to_tuple([parse_hextet(P) || P <- Parts]);
+                _ -> error(badarg)
+            end;
+        [Left, Right] ->
+            LParts = split_hextets(Left),
+            RParts = split_hextets(Right),
+            Need = 8 - (length(LParts) + length(RParts)),
+            case Need >= 1 of
+                true ->
+                    Zeros = lists:duplicate(Need, 0),
+                    list_to_tuple(
+                        [parse_hextet(P) || P <- LParts] ++ Zeros ++ [parse_hextet(P) || P <- RParts]
+                    );
+                false ->
+                    error(badarg)
+            end;
+        _ ->
+            %% More than one ::
+            error(badarg)
+    end.
+
+%% @private
+split_hextets("") ->
+    [];
+split_hextets(S) ->
+    string:split(S, ":", all).
+
+%% @private
+parse_hextet(S) when is_list(S), S =/= "" ->
+    case length(S) > 4 of
+        true ->
+            error(badarg);
+        false ->
+            V = list_to_integer(S, 16),
+            case V >= 0 andalso V =< 65535 of
+                true -> V;
+                false -> error(badarg)
+            end
+    end;
+parse_hextet(_) ->
+    error(badarg).

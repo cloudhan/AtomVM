@@ -1,0 +1,35 @@
+/*
+ * This file is part of AtomVM.
+ *
+ * Copyright 2019-2026 Davide Bettio <davide@uninstall.it>
+ * Copyright 2026 AtomVM contributors
+ *
+ * SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
+ */
+
+X(PROTO_ATOM, "\x5", "proto")
+X(UDP_ATOM, "\x3", "udp")
+X(TCP_ATOM, "\x3", "tcp")
+X(SOCKET_ATOM, "\x6", "socket")
+X(FCNTL_ATOM, "\x5", "fcntl")
+X(BIND_ATOM, "\x4", "bind")
+X(GETSOCKNAME_ATOM, "\xB", "getsockname")
+X(RECVFROM_ATOM, "\x8", "recvfrom")
+X(RECV_ATOM, "\x4", "recv")
+X(SENDTO_ATOM, "\x6", "sendto")
+X(SEND_ATOM, "\x4", "send")
+
+X(ADDRESS_ATOM, "\x7", "address")
+X(CONTROLLING_PROCESS_ATOM, "\x13", "controlling_process")
+X(ACTIVE_ATOM, "\x6", "active")
+X(BUFFER_ATOM, "\x6", "buffer")
+
+X(GETADDRINFO_ATOM, "\xB", "getaddrinfo")
+X(NO_SUCH_HOST_ATOM, "\xC", "no_such_host")
+X(TCP_CLOSED_ATOM, "\xA", "tcp_closed")
+
+X(LISTEN_ATOM, "\x6", "listen")
+X(BACKLOG_ATOM, "\x7", "backlog")
+X(ACCEPT_ATOM, "\x6", "accept")
+X(FD_ATOM, "\x2", "fd")
+X(GENERIC_WIN32_ATOM, "\xD", "generic_win32")

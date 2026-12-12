@@ -49,7 +49,10 @@
     | {buffer, pos_integer()}
     | {timeout, timeout()}
     | list
-    | binary.
+    | binary
+    | inet
+    | inet6
+    | {ifaddr, inet:ip_address()}.
 
 -type listen_option() :: option().
 -type connect_option() :: option().
@@ -70,12 +73,13 @@
 %% @hidden
 connect(Address, Port, Options) ->
     ControllingProcess = self(),
-    case socket:open(inet, stream, tcp) of
+    Family = select_family(Options),
+    case socket:open(Family, stream, tcp) of
         {ok, Socket} ->
-            case inet:getaddr(Address, inet) of
+            case inet:getaddr(Address, Family) of
                 {ok, Address0} ->
                     case
-                        socket:connect(Socket, #{family => inet, addr => Address0, port => Port})
+                        socket:connect(Socket, #{family => Family, addr => Address0, port => Port})
                     of
                         ok ->
                             EffectiveOptions = maps:merge(
@@ -118,13 +122,14 @@ recv(Socket, Length, Timeout) ->
     {ok, ListeningSocket :: inet:socket()} | {error, Reason :: reason()}.
 listen(Port, Options) ->
     ControllingProcess = self(),
-    case socket:open(inet, stream, tcp) of
+    Family = select_family(Options),
+    case socket:open(Family, stream, tcp) of
         {ok, Socket} ->
             EffectiveOptions = maps:merge(
                 ?DEFAULT_OPTIONS, proplist_to_map(Options)
             ),
             Addr = maps:get(ifaddr, EffectiveOptions, any),
-            case socket:bind(Socket, #{family => inet, addr => Addr, port => Port}) of
+            case socket:bind(Socket, #{family => Family, addr => Addr, port => Port}) of
                 ok ->
                     case socket:listen(Socket) of
                         ok ->
@@ -174,7 +179,7 @@ controlling_process(Socket, Pid) ->
 
 %% @hidden
 port(Socket) ->
-    call(Socket, get_port).
+    call(Socket, port).
 
 %% @hidden
 sockname(Socket) ->
@@ -436,6 +441,13 @@ terminate(Reason, State) ->
 %%
 
 %% @private
+select_family(Options) ->
+    case lists:member(inet6, Options) of
+        true -> inet6;
+        false -> inet
+    end.
+
+%% @private
 proplist_to_map(PropList) ->
     proplist_to_map(PropList, #{}).
 
@@ -555,7 +567,25 @@ handle_passive_recv(State, From, Length, _Timeout) ->
 
 %% @private
 call(Pid, Request) ->
-    gen_server:call(Pid, Request, infinity).
+    try
+        gen_server:call(Pid, Request, infinity)
+    catch
+        %% Double-close / post-close ops: match OTP port-driver behavior.
+        exit:{noproc, _} ->
+            closed_call_result(Request);
+        exit:{{noproc, _}, _} ->
+            closed_call_result(Request);
+        exit:{normal, _} ->
+            closed_call_result(Request)
+    end.
+
+%% @private
+closed_call_result(close) ->
+    ok;
+closed_call_result({recv, _Length, _Timeout}) ->
+    {error, closed};
+closed_call_result(_Request) ->
+    {error, closed}.
 
 %% @private
 maybe_encode_binary(Options, Data) ->

@@ -59,9 +59,12 @@ has_command("BEAM", Command) ->
     R = os:cmd("command -v " ++ Command),
     R =/= [];
 has_command("ATOM", Command) ->
-    {ok, _, Fd} = atomvm:subprocess("/bin/sh", ["sh", "-c", "command -v " ++ Command], undefined, [
-        stdout
-    ]),
+    ShellCmd =
+        case atomvm:platform() of
+            generic_win32 -> "where " ++ Command ++ " 2>nul";
+            _ -> "command -v " ++ Command
+        end,
+    {ok, _, Fd} = atom_shell(ShellCmd),
     Result =
         case atomvm:posix_read(Fd, 200) of
             eof -> false;
@@ -70,11 +73,24 @@ has_command("ATOM", Command) ->
     ok = atomvm:posix_close(Fd),
     Result.
 
+atom_shell(Command) ->
+    case atomvm:platform() of
+        generic_win32 ->
+            atomvm:subprocess(
+                "C:\\Windows\\System32\\cmd.exe",
+                ["cmd.exe", "/c", Command],
+                undefined,
+                [stdout]
+            );
+        _ ->
+            atomvm:subprocess("/bin/sh", ["sh", "-c", Command], undefined, [stdout])
+    end.
+
 ensure_epmd("BEAM") ->
     _ = os:cmd("epmd -daemon"),
     ok;
 ensure_epmd("ATOM") ->
-    {ok, _, Fd} = atomvm:subprocess("/bin/sh", ["sh", "-c", "epmd -daemon"], undefined, [stdout]),
+    {ok, _, Fd} = atom_shell("epmd -daemon"),
     ok = atomvm:posix_close(Fd),
     ok.
 
@@ -543,7 +559,7 @@ test_ping_with_avm_dist_opts("ATOM" = Platform) ->
 subprocess("BEAM", Command) ->
     open_port({spawn_executable, "/bin/sh"}, [{args, ["-c", Command]}, {line, 256}, eof, in]);
 subprocess("ATOM", Command) ->
-    {ok, _, Fd} = atomvm:subprocess("/bin/sh", ["sh", "-c", Command], undefined, [stdout]),
+    {ok, _, Fd} = atom_shell(Command),
     Fd.
 
 subprocess_line("BEAM", Port) ->

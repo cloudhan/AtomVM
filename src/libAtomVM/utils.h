@@ -38,33 +38,113 @@
 extern "C" {
 #endif
 
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-#ifdef __GNUC__
-#define READ_32_ALIGNED(ptr) \
-    __builtin_bswap32(*((uint32_t *) (ptr)))
+/*
+ * Packed struct attribute. MSVC uses #pragma pack; GCC/Clang use attributes.
+ * Usage: struct AVM_PACKED_ATTR Name { ... } AVM_PACKED;
+ */
+#if defined(_MSC_VER)
+#define AVM_PACKED_ATTR
+#define AVM_PACKED
+#define AVM_PACKED_PUSH __pragma(pack(push, 1))
+#define AVM_PACKED_POP __pragma(pack(pop))
+#else
+#define AVM_PACKED_ATTR
+#define AVM_PACKED __attribute__((packed))
+#define AVM_PACKED_PUSH
+#define AVM_PACKED_POP
+#endif
+
+#if defined(_MSC_VER)
+#define AVM_DEPRECATED(msg) __declspec(deprecated(msg))
+#elif defined(__GNUC__)
+#define AVM_DEPRECATED(msg) __attribute__((deprecated(msg)))
+#else
+#define AVM_DEPRECATED(msg)
+#endif
+
+/* Little-endian detection: GCC/Clang predefs, or Windows/MSVC (LE only). */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define AVM_LITTLE_ENDIAN 1
+#elif defined(_WIN32)
+#define AVM_LITTLE_ENDIAN 1
+#elif defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#define AVM_BIG_ENDIAN 1
+#endif
+
+/*
+ * Portable libAtomVM sources (intn, term, bitstring, …) gate on GCC-style
+ * __BYTE_ORDER__ / __ORDER_*_ENDIAN__. MSVC does not define those; provide
+ * them whenever we already know the host endianness so LE paths are compiled.
+ */
+#if defined(AVM_LITTLE_ENDIAN)
+#ifndef __ORDER_LITTLE_ENDIAN__
+#define __ORDER_LITTLE_ENDIAN__ 1234
+#endif
+#ifndef __ORDER_BIG_ENDIAN__
+#define __ORDER_BIG_ENDIAN__ 4321
+#endif
+#ifndef __BYTE_ORDER__
+#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__
+#endif
+#ifndef __LITTLE_ENDIAN__
+#define __LITTLE_ENDIAN__ 1
+#endif
+#elif defined(AVM_BIG_ENDIAN)
+#ifndef __ORDER_LITTLE_ENDIAN__
+#define __ORDER_LITTLE_ENDIAN__ 1234
+#endif
+#ifndef __ORDER_BIG_ENDIAN__
+#define __ORDER_BIG_ENDIAN__ 4321
+#endif
+#ifndef __BYTE_ORDER__
+#define __BYTE_ORDER__ __ORDER_BIG_ENDIAN__
+#endif
+#endif
+
+#if defined(AVM_LITTLE_ENDIAN)
+
+#if defined(__GNUC__)
+#define AVM_BSWAP16(x) __builtin_bswap16(x)
+#define AVM_BSWAP32(x) __builtin_bswap32(x)
+#define AVM_BSWAP64(x) __builtin_bswap64(x)
+#elif defined(_MSC_VER)
+#include <stdlib.h>
+#define AVM_BSWAP16(x) _byteswap_ushort((unsigned short) (x))
+#define AVM_BSWAP32(x) _byteswap_ulong((unsigned long) (x))
+#define AVM_BSWAP64(x) _byteswap_uint64((unsigned __int64) (x))
+#else
+#define AVM_BSWAP16(x) ((uint16_t) ((((x) &0xFFu) << 8) | (((x) &0xFF00u) >> 8)))
+#define AVM_BSWAP32(x) \
+    ((uint32_t) ((((x) &0xFFu) << 24) | (((x) &0xFF00u) << 8) | (((x) &0xFF0000u) >> 8) | (((x) &0xFF000000u) >> 24)))
+#define AVM_BSWAP64(x)                                                                                              \
+    ((uint64_t) ((((x) &0xFFull) << 56) | (((x) &0xFF00ull) << 40) | (((x) &0xFF0000ull) << 24) | (((x) &0xFF000000ull) << 8) \
+        | (((x) &0xFF00000000ull) >> 8) | (((x) &0xFF0000000000ull) >> 24) | (((x) &0xFF000000000000ull) >> 40)       \
+        | (((x) &0xFF00000000000000ull) >> 56)))
+#endif
+
+#if defined(__GNUC__) || defined(_MSC_VER)
+#define READ_32_ALIGNED(ptr) AVM_BSWAP32(*((uint32_t *) (ptr)))
 #else
 #define READ_32_ALIGNED(ptr) \
     ((((uint8_t *) (ptr))[0] << 24) | (((uint8_t *) (ptr))[1] << 16) | (((uint8_t *) (ptr))[2] << 8) | ((uint8_t *) (ptr))[3])
 #endif
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86) || defined(__aarch64__) || defined(_M_ARM64)
-#define READ_64_UNALIGNED(ptr) \
-    __builtin_bswap64(*((uint64_t *) (ptr)))
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86) || defined(__aarch64__) || defined(_M_ARM64) \
+    || defined(__GNUC__) || defined(_MSC_VER)
+#define READ_64_UNALIGNED(ptr) AVM_BSWAP64(*((uint64_t *) (ptr)))
 
 #define WRITE_64_UNALIGNED(ptr, val) \
-    *((uint64_t *) (ptr)) = __builtin_bswap64(val)
+    *((uint64_t *) (ptr)) = AVM_BSWAP64(val)
 
-#define READ_32_UNALIGNED(ptr) \
-    __builtin_bswap32(*((uint32_t *) (ptr)))
+#define READ_32_UNALIGNED(ptr) AVM_BSWAP32(*((uint32_t *) (ptr)))
 
 #define WRITE_32_UNALIGNED(ptr, val) \
-    *((uint32_t *) (ptr)) = __builtin_bswap32(val)
+    *((uint32_t *) (ptr)) = AVM_BSWAP32(val)
 
-#define READ_16_UNALIGNED(ptr) \
-    __builtin_bswap16(*((uint16_t *) (ptr)))
+#define READ_16_UNALIGNED(ptr) AVM_BSWAP16(*((uint16_t *) (ptr)))
 
 #define WRITE_16_UNALIGNED(ptr, val) \
-    *((uint16_t *) (ptr)) = __builtin_bswap16(val)
+    *((uint16_t *) (ptr)) = AVM_BSWAP16(val)
 
 #else
 #define READ_64_UNALIGNED(ptr) \
@@ -103,19 +183,10 @@ extern "C" {
     }
 #endif
 
-#ifdef __GNUC__
-#define ENDIAN_SWAP_32(value) __builtin_bswap32(value)
-#else
-#define ENDIAN_SWAP_32(value) ((((value) &0xFF) << 24) | (((value) &0xFF00) << 8) | (((value) &0xFF0000) >> 8) | (((value) &0xFF000000) >> 24))
-#endif
+#define ENDIAN_SWAP_32(value) AVM_BSWAP32(value)
+#define ENDIAN_SWAP_16(value) AVM_BSWAP16(value)
 
-#ifdef __GNUC__
-#define ENDIAN_SWAP_16(value) __builtin_bswap16(value)
-#else
-#define ENDIAN_SWAP_16(value) ((((value) &0xFF) << 8) | (((value) &0xFF00) >> 8))
-#endif
-
-#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#elif defined(AVM_BIG_ENDIAN)
 
 #define READ_64_UNALIGNED(ptr) \
     ((((uint64_t) ((uint8_t *) (ptr))[0]) << 56) | (((uint64_t) ((uint8_t *) (ptr))[1]) << 48) | (((uint64_t) ((uint8_t *) (ptr))[2]) << 40) | (((uint64_t) ((uint8_t *) (ptr))[3]) << 32) | (((uint64_t) ((uint8_t *) (ptr))[4]) << 24) | (((uint64_t) ((uint8_t *) (ptr))[5]) << 16) | (((uint64_t) ((uint8_t *) (ptr))[6]) << 8) | (((uint64_t) ((uint8_t *) (ptr))[7])))
@@ -320,10 +391,9 @@ static inline __attribute__((always_inline)) func_ptr_t cast_void_to_func_ptr(vo
 #endif
 
 #ifdef __GNUC__
-#define NO_DISCARD \
-    __attribute__((warn_unused_result))
+#define NO_DISCARD __attribute__((warn_unused_result))
 #else
-#define NO_DISCARD(...)
+#define NO_DISCARD
 #endif
 
 #ifdef __GNUC__
@@ -1050,6 +1120,30 @@ typedef enum
  */
 int int64_parse_ascii_buf(const char buf[], size_t buf_len, unsigned int base,
     buf_to_int64_options_t options, int64_t *out);
+
+/*
+ * MSVC CRT lacks several POSIX helpers used by portable libAtomVM code.
+ * Implementations live in platforms/generic_win32/lib/win32_compat.c.
+ * Prototypes must be visible at every call site: without them, MSVC assumes
+ * int return and sign-extends pointer results (movsxd), which corrupts
+ * memmem/gmtime_r results and causes access violations.
+ */
+#if defined(_WIN32)
+#include <time.h>
+
+void bzero(void *s, size_t n);
+struct tm *gmtime_r(const time_t *timer, struct tm *buf);
+struct tm *localtime_r(const time_t *timer, struct tm *buf);
+/**
+ * @brief Convert @p timer to local wall time in IANA zone @p tzstr on Windows.
+ * @details Maps a small set of IANA names to Windows Dynamic Time Zones.
+ * Returns NULL with errno=EINVAL for unknown zones.
+ */
+struct tm *win32_localtime_tz(const time_t *timer, struct tm *result, const char *tzstr);
+void *memmem(const void *haystack, size_t haystacklen, const void *needle, size_t needlelen);
+int setenv(const char *name, const char *value, int overwrite);
+int unsetenv(const char *name);
+#endif
 
 #ifdef __cplusplus
 }
